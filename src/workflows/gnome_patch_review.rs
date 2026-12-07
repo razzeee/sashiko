@@ -223,13 +223,6 @@ pub(super) fn stage_short_label(name: &str) -> Option<&'static str> {
     consolidation_stage_by_name(name).map(|s| s.short)
 }
 
-fn validate_gnome_planning_output_with_effort(
-    out: &PlanningOutput,
-    _state: &LinuxPatchReviewState,
-) -> Result<(), String> {
-    validate_planning_stage_efforts(analysis_stage_by_name, out)
-}
-
 fn planning_stage_with_effort(
     temperature: f32,
     effort: Option<crate::ai::EffortMode>,
@@ -241,6 +234,8 @@ fn planning_stage_with_effort(
         .map(|s| s.name)
         .collect();
     let optional_list = optional_stages.join(", ");
+    let selected_schema =
+        json!({"type":"array", "items":{"type":"string", "enum":optional_stages}});
 
     let (sys_prompt, output_format) = if dynamic_effort {
         let stage_efforts_schema = build_stage_efforts_schema(ANALYSIS_STAGES);
@@ -251,15 +246,11 @@ fn planning_stage_with_effort(
             OutputFormat::json_with_schema(json!({
                 "type": "object",
                 "properties": {
-                    "relevant_stages": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    },
+                    "relevant_stages": selected_schema,
                     "stage_efforts": stage_efforts_schema
                 },
                 "required": ["relevant_stages", "stage_efforts"]
             }))
-            .with_validator(validate_gnome_planning_output_with_effort)
             .with_feedback_formatter(format_planning_feedback),
         )
     } else {
@@ -270,10 +261,7 @@ fn planning_stage_with_effort(
             OutputFormat::json_with_schema(json!({
                 "type": "object",
                 "properties": {
-                    "relevant_stages": {
-                        "type": "array",
-                        "items": { "type": "string" }
-                    }
+                    "relevant_stages": selected_schema
                 },
                 "required": ["relevant_stages"]
             })),
@@ -290,7 +278,13 @@ fn planning_stage_with_effort(
                 s.target_commit_diff.clone()
             }),
         )
-        .output_format(output_format)
+        .output_format(output_format.with_validator(move |out: &PlanningOutput, _| {
+            if let Some(name) = out.relevant_stages.iter().find(|name| !optional_stages.contains(&name.as_str())) {
+                return Err(format!("Unknown optional stage {name:?}. Choose from {optional_list}, or return an empty relevant_stages list."));
+            }
+            if dynamic_effort { validate_planning_stage_efforts(analysis_stage_by_name, out)?; }
+            Ok(())
+        }))
         .policy(StagePolicy {
             tools: ToolScope::None,
             max_turns: 1,
@@ -587,6 +581,30 @@ mod tests {
                 .validate(&response.to_string(), &state)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn planning_rejects_unknown_specialists() {
+        let state = LinuxPatchReviewState::default();
+        for effort in [None, Some(crate::ai::EffortMode::Dynamic)] {
+            let stage = planning_stage_with_effort(0.0, effort);
+            let mut response = json!({"relevant_stages":["build"], "stage_efforts":{"goal":"medium", "implementation":"medium", "execution-flow":"medium", "configuration":"medium"}});
+            assert!(
+                stage
+                    .output_format
+                    .validate(&response.to_string(), &state)
+                    .is_err()
+            );
+            for names in [json!(["configuration"]), json!([])] {
+                response["relevant_stages"] = names;
+                assert!(
+                    stage
+                        .output_format
+                        .validate(&response.to_string(), &state)
+                        .is_ok()
+                );
+            }
+        }
     }
 
     #[test]
