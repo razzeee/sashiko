@@ -1913,6 +1913,13 @@ pub struct PatchworkOutboxRow {
     pub created_at: i64,
 }
 
+#[cfg(feature = "server")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForgeReviewObservation {
+    patchset_id: i64,
+    generation: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ForgeOutboxRow {
     pub id: i64,
@@ -3660,6 +3667,20 @@ impl Database {
                 tx.execute("PRAGMA user_version = 24", ()).await?;
                 tx.commit().await?;
             }
+        }
+
+        if current_version < 25 {
+            let tx = self.begin_immediate_transaction().await?;
+            let mut rows = tx.query("PRAGMA user_version", ()).await?;
+            let locked_version: u32 = rows.next().await?.context("missing user_version")?.get(0)?;
+            drop(rows);
+            if locked_version < 25 {
+                tx.execute_batch(include_str!("migrations/025_superseded_forge_reviews.sql"))
+                    .await?;
+                Self::repair_legacy_github_outbox(&tx).await?;
+                tx.execute("PRAGMA user_version = 25", ()).await?;
+            }
+            tx.commit().await?;
         }
 
         let has_patchwork_outbox = {
@@ -11159,12 +11180,19 @@ impl Database {
         Ok(())
     }
 
-    fn mr_urls_share_repo(mr_url_a: Option<&str>, mr_url_b: Option<&str>) -> bool {
-        let repo_a = mr_url_a.and_then(crate::forge::extract_owner_repo_from_mr_url);
-        let repo_b = mr_url_b.and_then(crate::forge::extract_owner_repo_from_mr_url);
-        match (repo_a.as_deref(), repo_b.as_deref()) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            (None, None) => mr_url_a == mr_url_b,
+    fn same_forge_request(a: Option<&str>, b: Option<&str>, number: Option<i64>) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(a), Some(b), Some(number)) = (a, b, number) else {
+            return false;
+        };
+        let registry = crate::forge::ForgeRegistry::builtins();
+        match (
+            registry.request_target(a, number),
+            registry.request_target(b, number),
+        ) {
+            (Some((ap, ar)), Some((bp, br))) => ap == bp && ar.eq_ignore_ascii_case(&br),
             _ => false,
         }
     }
@@ -11198,7 +11226,9 @@ impl Database {
                 let existing_subject: String = row.get::<Option<String>>(1)?.unwrap_or_default();
                 let stored_ver: Option<u32> = row.get(2)?;
                 let row_mr_url: Option<String> = row.get(3)?;
-                if mr_url.is_some() && !Self::mr_urls_share_repo(mr_url, row_mr_url.as_deref()) {
+                if mr_url.is_some()
+                    && !Self::same_forge_request(mr_url, row_mr_url.as_deref(), Some(mr_number))
+                {
                     continue;
                 }
                 if let Some(v) = stored_ver
@@ -11225,9 +11255,9 @@ impl Database {
                 let mut older_count: u32 = 0;
                 while let Some(crow) = count_rows.next().await? {
                     let older_mr_url: Option<String> = crow.get(0)?;
-                    if scope_url
-                        .is_none_or(|u| Self::mr_urls_share_repo(Some(u), older_mr_url.as_deref()))
-                    {
+                    if scope_url.is_none_or(|u| {
+                        Self::same_forge_request(Some(u), older_mr_url.as_deref(), Some(mr_number))
+                    }) {
                         older_count += 1;
                     }
                 }
@@ -11247,7 +11277,9 @@ impl Database {
         while let Some(row) = rows.next().await? {
             let ver: i64 = row.get(0)?;
             let row_mr_url: Option<String> = row.get(1)?;
-            if mr_url.is_none_or(|u| Self::mr_urls_share_repo(Some(u), row_mr_url.as_deref())) {
+            if mr_url.is_none_or(|u| {
+                Self::same_forge_request(Some(u), row_mr_url.as_deref(), Some(mr_number))
+            }) {
                 max_ver = max_ver.max(ver);
                 count += 1;
             }
@@ -14011,6 +14043,29 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn supersede_forge_review(
+        &self,
+        observation: ForgeReviewObservation,
+    ) -> Result<()> {
+        let id = observation.patchset_id;
+        let tx = self.begin_immediate_transaction().await?;
+        let db = self.with_connection((*tx).clone());
+        let marked = db.execute(
+            "INSERT OR IGNORE INTO superseded_forge_reviews (patchset_id)
+             SELECT ps.id FROM patchsets ps LEFT JOIN forge_review_generations g ON g.patchset_id = ps.id
+             WHERE ps.id = ? AND COALESCE(g.generation, 0) = ?",
+            libsql::params![id, observation.generation],
+        ).await?;
+        if marked == 0 {
+            return tx.commit().await;
+        }
+        if !db.cancel_patchset(id, true).await? {
+            db.cancel_outbox_for_patchset(id, "Superseded by a newer forge revision")
+                .await?;
+        }
+        tx.commit().await
+    }
+
     pub async fn cancel_patchset(&self, id: i64, force: bool) -> Result<bool> {
         let allowed_statuses = if force {
             "('Fetching', 'Pending', 'Awaiting Review', 'Incomplete', 'In Review')"
@@ -14112,6 +14167,42 @@ impl Database {
         Ok(true)
     }
 
+    pub(crate) async fn snapshot_forge_review_candidates(
+        &self,
+        provider: &str,
+        repo: &str,
+        number: i64,
+        head: &str,
+    ) -> Result<Vec<ForgeReviewObservation>> {
+        let mut rows = self.read_conn().query(
+            "SELECT id, cover_letter_message_id, mr_url, COALESCE(g.generation, 0) FROM patchsets
+             LEFT JOIN forge_review_generations g ON g.patchset_id = patchsets.id
+             WHERE mr_number = ? AND mr_url IS NOT NULL AND status != 'Cancelled'
+               AND NOT EXISTS (SELECT 1 FROM superseded_forge_reviews WHERE patchset_id = patchsets.id)",
+            libsql::params![number],
+        ).await?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let Some(message) = row.get::<Option<String>>(1)? else {
+                continue;
+            };
+            let url: String = row.get(2)?;
+            if let Some((row_provider, row_repo)) =
+                crate::forge::ForgeRegistry::builtins().request_target(&url, number)
+                && row_provider == provider
+                && row_repo.eq_ignore_ascii_case(repo)
+                && let Some(sha) = Self::forge_message_head(&message)
+                && !sha.eq_ignore_ascii_case(head)
+            {
+                candidates.push(ForgeReviewObservation {
+                    patchset_id: row.get(0)?,
+                    generation: row.get(3)?,
+                });
+            }
+        }
+        Ok(candidates)
+    }
+
     pub async fn reconcile_superseded_pr_patchsets(
         &self,
         _current_id: i64,
@@ -14132,11 +14223,10 @@ impl Database {
             None => self.with_connection(self.conn.clone()),
         };
 
-        let target_repo = mr_url.and_then(crate::forge::extract_owner_repo_from_mr_url);
         let mut rows = tx_db
             .read_conn()
             .query(
-                "SELECT id, subject, mr_url, version FROM patchsets WHERE mr_number = ? ORDER BY id ASC LIMIT 200",
+                "SELECT id, subject, mr_url, version FROM patchsets WHERE mr_number = ? ORDER BY id ASC",
                 libsql::params![num],
             )
             .await?;
@@ -14148,15 +14238,7 @@ impl Database {
             let row_mr_url: Option<String> = row.get(2)?;
             let stored_ver: Option<u32> = row.get(3)?;
 
-            let same_repo = match (target_repo.as_deref(), row_mr_url.as_deref()) {
-                (Some(target), Some(r_url)) => {
-                    crate::forge::extract_owner_repo_from_mr_url(r_url).as_deref() == Some(target)
-                }
-                (None, Some(r_url)) => mr_url == Some(r_url),
-                (None, None) => mr_url.is_none(),
-                (Some(_), None) => false,
-            };
-            if !same_repo {
+            if !Self::same_forge_request(mr_url, row_mr_url.as_deref(), Some(num)) {
                 continue;
             }
 
@@ -16001,7 +16083,7 @@ impl Database {
                     let mut rows = tx_db
                         .read_conn()
                         .query(
-                            "SELECT ps.id, ps.thread_id, ps.mr_url
+                            "SELECT ps.id, ps.thread_id, ps.mr_url, EXISTS (SELECT 1 FROM superseded_forge_reviews WHERE patchset_id = ps.id)
                              FROM patchsets ps
                              WHERE ps.cover_letter_message_id = ?",
                             libsql::params![clid.clone()],
@@ -16012,14 +16094,17 @@ impl Database {
                         let old_thread_id: Option<i64> = row.get(1)?;
                         let ps_mr_url: Option<String> = row.get(2)?;
                         if (mr_url.is_some() || ps_mr_url.is_some())
-                            && !Self::mr_urls_share_repo(mr_url, ps_mr_url.as_deref())
+                            && !Self::same_forge_request(mr_url, ps_mr_url.as_deref(), mr_number)
                         {
                             continue;
                         }
-                        candidates_in_repo.push((old_id, old_thread_id, ps_mr_url));
+                        let superseded = row.get::<i64>(3)? != 0;
+                        candidates_in_repo.push((old_id, old_thread_id, ps_mr_url, superseded));
                     }
                 }
-                for (old_id, old_thread_id, ps_mr_url) in candidates_in_repo {
+                for (old_id, old_thread_id, ps_mr_url, mut superseded_in_same_repo) in
+                    candidates_in_repo
+                {
                     let scope_url = mr_url.or(ps_mr_url.as_deref());
                     let mut newer_rows = tx_db
                         .read_conn()
@@ -16028,11 +16113,10 @@ impl Database {
                             libsql::params![num, old_id],
                         )
                         .await?;
-                    let mut superseded_in_same_repo = false;
                     while let Some(nrow) = newer_rows.next().await? {
                         let newer_mr_url: Option<String> = nrow.get(0)?;
                         if scope_url.is_none_or(|u| {
-                            Self::mr_urls_share_repo(Some(u), newer_mr_url.as_deref())
+                            Self::same_forge_request(Some(u), newer_mr_url.as_deref(), mr_number)
                         }) {
                             superseded_in_same_repo = true;
                             break;
@@ -16174,7 +16258,7 @@ impl Database {
                     let status: String = row.get::<Option<String>>(1)?.unwrap_or_default();
                     let row_mr_url: Option<String> = row.get(2)?;
                     if (mr_url.is_some() || row_mr_url.is_some())
-                        && !Self::mr_urls_share_repo(mr_url, row_mr_url.as_deref())
+                        && !Self::same_forge_request(mr_url, row_mr_url.as_deref(), mr_number)
                     {
                         continue;
                     }
@@ -16212,6 +16296,13 @@ impl Database {
                             libsql::params![clid.clone(), clid.clone()],
                         )
                         .await?;
+                }
+                if mr_number.is_some() {
+                    tx_db.execute(
+                        "INSERT INTO forge_review_generations (patchset_id, generation) VALUES (?, 1)
+                         ON CONFLICT(patchset_id) DO UPDATE SET generation = generation + 1",
+                        [id],
+                    ).await?;
                 }
                 tx.commit().await?;
                 self.reconcile_superseded_pr_patchsets(id, mr_url, mr_number)
@@ -17247,29 +17338,13 @@ impl Database {
             return Ok(());
         }
 
-        let mut newer_rows = tx
-            .query(
-                "SELECT 1 FROM patchsets
-                 WHERE mr_number = ?
-                   AND id > ?
-                   AND mr_url IS NOT NULL
-                   AND (
-                       instr(lower(mr_url), '/' || lower(?) || '/pull/') > 0
-                       OR instr(lower(mr_url), '/' || lower(?) || '/-/merge_requests/') > 0
-                       OR instr(lower(mr_url), '/' || lower(?) || '/merge_requests/') > 0
-                   )
-                 LIMIT 1",
-                libsql::params![pr_number, patchset_id, repo, repo, repo],
-            )
-            .await?;
-        if newer_rows.next().await?.is_some() {
+        if Self::has_newer_forge_revision(&tx, patchset_id, provider, repo, pr_number).await? {
             debug!(
                 "Skipping forge outbox insertion for patchset {} (PR #{} has a newer revision)",
                 patchset_id, pr_number
             );
             return Ok(());
         }
-        drop(newer_rows);
 
         let existing: Option<(i64, String, String)> = {
             let mut rows = tx
@@ -17374,7 +17449,52 @@ impl Database {
         Ok(())
     }
 
-    pub async fn lock_pending_forge_outbox(&self) -> Result<Option<ForgeOutboxRow>> {
+    async fn has_newer_forge_revision(
+        tx: &DatabaseTransaction,
+        id: i64,
+        provider: &str,
+        repo: &str,
+        number: i64,
+    ) -> Result<bool> {
+        let mut rows = tx.query("SELECT mr_url FROM patchsets WHERE mr_number = ? AND id > ? AND mr_url IS NOT NULL", libsql::params![number, id]).await?;
+        while let Some(row) = rows.next().await? {
+            if let Some((other_provider, other_repo)) = crate::forge::ForgeRegistry::builtins()
+                .request_target(&row.get::<String>(0)?, number)
+                && other_provider == provider
+                && other_repo.eq_ignore_ascii_case(repo)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn repair_legacy_github_outbox(tx: &DatabaseTransaction) -> Result<()> {
+        let mut rows = tx.query("SELECT f.id, f.repo, f.pr_number, ps.mr_url
+            FROM forge_outbox f JOIN patchsets ps ON ps.id = f.patchset_id AND ps.mr_number = f.pr_number
+            WHERE f.provider = 'gitlab' AND instr(ps.mr_url, 'gitlab') > 0
+              AND f.status IN ('Pending', 'Embargoed', 'Sending') ORDER BY f.id", ()).await?;
+        while let Some(row) = rows.next().await? {
+            let repo: String = row.get(1)?;
+            let url: String = row.get(3)?;
+            if let Some(("github", resolved)) =
+                crate::forge::ForgeRegistry::builtins().request_target(&url, row.get(2)?)
+                && resolved.eq_ignore_ascii_case(&repo)
+            {
+                tx.execute(
+                    "UPDATE forge_outbox SET provider = 'github' WHERE id = ?",
+                    [row.get::<i64>(0)?],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn lock_pending_forge_outbox(
+        &self,
+        provider: &str,
+    ) -> Result<Option<ForgeOutboxRow>> {
         let tx = self.begin_immediate_transaction().await?;
         tx.execute(
             "UPDATE forge_outbox
@@ -17387,65 +17507,75 @@ impl Database {
                        SELECT 1 FROM patchsets ps
                        WHERE ps.id = forge_outbox.patchset_id AND ps.status = 'Cancelled'
                    )
-                   OR EXISTS (
-                       SELECT 1 FROM patchsets ps2
-                       WHERE ps2.mr_number = forge_outbox.pr_number
-                         AND ps2.id > forge_outbox.patchset_id
-                         AND ps2.mr_url IS NOT NULL
-                         AND (
-                             instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/pull/') > 0
-                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/-/merge_requests/') > 0
-                             OR instr(lower(ps2.mr_url), '/' || lower(forge_outbox.repo) || '/merge_requests/') > 0
-                         )
-                   )
+                   OR EXISTS (SELECT 1 FROM superseded_forge_reviews WHERE patchset_id = forge_outbox.patchset_id)
                )",
             (),
         )
         .await?;
 
         let now = chrono::Utc::now().timestamp();
-        let claimed = {
-            let mut rows = tx
+        while let Some(row) = Self::claim_forge_summary(&tx, provider, now).await? {
+            if !Self::has_newer_forge_revision(
+                &tx,
+                row.patchset_id,
+                &row.provider,
+                &row.repo,
+                row.pr_number,
+            )
+            .await?
+            {
+                tx.commit().await?;
+                return Ok(Some(row));
+            }
+            tx.execute("UPDATE forge_outbox SET status = 'Cancelled', locked_at = NULL, error_log = 'Superseded by a newer forge revision' WHERE id = ?", [row.id]).await?;
+        }
+        tx.commit().await?;
+        Ok(None)
+    }
+
+    async fn claim_forge_summary(
+        tx: &DatabaseTransaction,
+        provider: &str,
+        now: i64,
+    ) -> Result<Option<ForgeOutboxRow>> {
+        let mut rows = tx
                 .query(
                     "UPDATE forge_outbox
                      SET status = 'Sending', locked_at = ?
                      WHERE id = (
                          SELECT id FROM forge_outbox
-                         WHERE status = 'Pending'
+                         WHERE status = 'Pending' AND provider = ?
                            AND (next_retry_at IS NULL OR next_retry_at <= ?)
                          LIMIT 1
                      )
                      RETURNING id, patchset_id, provider, repo, pr_number, head_sha, body, target_url, status, retry_count, next_retry_at, locked_at, error_log, created_at,
                          (SELECT mr_url FROM patchsets
                           WHERE id = forge_outbox.patchset_id AND mr_number = forge_outbox.pr_number)",
-                    libsql::params![now, now],
+                    libsql::params![now, provider, now],
                 )
                 .await?;
 
-            if let Some(row) = rows.next().await? {
-                Some(ForgeOutboxRow {
-                    id: row.get(0)?,
-                    patchset_id: row.get(1)?,
-                    provider: row.get(2)?,
-                    repo: row.get(3)?,
-                    pr_number: row.get(4)?,
-                    head_sha: row.get(5)?,
-                    body: row.get(6)?,
-                    target_url: row.get(7)?,
-                    status: row.get(8)?,
-                    retry_count: row.get(9)?,
-                    next_retry_at: row.get(10)?,
-                    locked_at: row.get(11)?,
-                    error_log: row.get(12)?,
-                    created_at: row.get(13)?,
-                    mr_url: row.get(14)?,
-                })
-            } else {
-                None
-            }
-        };
-        tx.commit().await?;
-        Ok(claimed)
+        if let Some(row) = rows.next().await? {
+            Ok(Some(ForgeOutboxRow {
+                id: row.get(0)?,
+                patchset_id: row.get(1)?,
+                provider: row.get(2)?,
+                repo: row.get(3)?,
+                pr_number: row.get(4)?,
+                head_sha: row.get(5)?,
+                body: row.get(6)?,
+                target_url: row.get(7)?,
+                status: row.get(8)?,
+                retry_count: row.get(9)?,
+                next_retry_at: row.get(10)?,
+                locked_at: row.get(11)?,
+                error_log: row.get(12)?,
+                created_at: row.get(13)?,
+                mr_url: row.get(14)?,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     pub async fn mark_forge_outbox_sent(&self, id: i64) -> Result<()> {
@@ -17858,6 +17988,14 @@ impl Database {
         Ok(())
     }
 
+    fn forge_message_head(message: &str) -> Option<&str> {
+        let message = message.trim_matches(['<', '>']);
+        let range = message.strip_suffix("@sashiko.local").unwrap_or(message);
+        let (_, head) = range.rsplit_once("..")?;
+        let head = head.trim_start_matches('.');
+        crate::forge::is_valid_git_sha(head).then_some(head)
+    }
+
     /// Return true if `(repo, mr_number, head_sha)` has already been ingested
     /// (in any terminal or in-progress review state, or `Fetching` backed by a
     /// `Pending`, `Fetching`, or `Done` `fetch_queue` row). Returns false when
@@ -17865,6 +18003,7 @@ impl Database {
     /// fetch placeholder, or was superseded by a newer PR push (`A -> B -> A`).
     pub async fn has_forge_pr_head_ingested(
         &self,
+        provider: &str,
         repo: &str,
         mr_number: i64,
         head_sha: &str,
@@ -17887,7 +18026,7 @@ impl Database {
                                       ''
                                   )
                               )
-                        ) AS has_active_fetch
+                        ) AS has_active_fetch, EXISTS (SELECT 1 FROM superseded_forge_reviews WHERE patchset_id = ps.id)
                  FROM patchsets ps
                  WHERE ps.mr_number = ?
                  ORDER BY ps.id DESC
@@ -17906,18 +18045,16 @@ impl Database {
             let Some(ref row_mr_url) = mr_url else {
                 continue;
             };
-            let Some(row_repo) = crate::forge::extract_owner_repo_from_mr_url(row_mr_url) else {
+            let Some((row_provider, row_repo)) =
+                crate::forge::ForgeRegistry::builtins().request_target(row_mr_url, mr_number)
+            else {
                 continue;
             };
-            if !row_repo.eq_ignore_ascii_case(repo) {
+            if row_provider != provider || !row_repo.eq_ignore_ascii_case(repo) {
                 continue;
             }
 
-            let trimmed = clid.trim_matches(|c| c == '<' || c == '>');
-            let clean_clid = trimmed.strip_suffix("@sashiko.local").unwrap_or(trimmed);
-            let row_head_sha = clean_clid
-                .rsplit_once("..")
-                .map(|(_, h)| h.trim_start_matches('.'));
+            let row_head_sha = Self::forge_message_head(&clid);
             if !row_head_sha.is_some_and(|h| h.eq_ignore_ascii_case(head_sha)) {
                 // A newer revision with a different head SHA was ingested more
                 // recently than any remaining rows, so `head_sha` is either
@@ -17927,6 +18064,9 @@ impl Database {
 
             if status == "Fetching" {
                 return Ok(has_active_fetch != 0);
+            }
+            if row.get::<i64>(5)? != 0 {
+                return Ok(false);
             }
             // "Failed to store PR description body" is no longer written, but
             // rows failed with it by earlier releases stay recoverable.
@@ -18142,7 +18282,7 @@ mod tests {
             .await?
             .expect("user_version row")
             .get(0)?;
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
 
         let mut columns = db.conn.query("PRAGMA table_info(reviews)", ()).await?;
         let mut names = std::collections::BTreeSet::new();
@@ -29692,8 +29832,93 @@ mod tests {
         )
         .await
         .unwrap();
-        let entry = db.lock_pending_forge_outbox().await.unwrap().unwrap();
+        let entry = db
+            .lock_pending_forge_outbox("github")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.patchset_id, ids[0]);
+    }
+
+    #[tokio::test]
+    async fn superseded_summary_cannot_be_claimed_after_a_failed_send() {
+        let db = setup_db().await;
+        let head = "b".repeat(40);
+        let patchset = db
+            .create_fetching_patchset(
+                &format!("mr-42-{}..{head}@sashiko.local", "a".repeat(40)),
+                "Review",
+                None,
+                None,
+                Some("https://github.com/org/pull/pull/42"),
+                None,
+                Some(42),
+                None,
+            )
+            .await
+            .unwrap();
+        db.update_patchset_status(patchset, "Reviewed")
+            .await
+            .unwrap();
+        assert!(
+            db.has_forge_pr_head_ingested("github", "org/pull", 42, &head)
+                .await
+                .unwrap()
+        );
+        let observed = db
+            .snapshot_forge_review_candidates("github", "org/pull", 42, &"c".repeat(40))
+            .await
+            .unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].patchset_id, patchset);
+        let reused = db
+            .create_fetching_patchset(
+                &format!("mr-42-{}..{head}@sashiko.local", "a".repeat(40)),
+                "Review",
+                None,
+                None,
+                Some("https://github.com/org/pull/pull/42"),
+                None,
+                Some(42),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused, patchset);
+        db.supersede_forge_review(observed[0]).await.unwrap();
+        db.conn.execute("INSERT INTO patchsets (mr_url, mr_number) VALUES ('https://example.org/org/pull/-/merge_requests/42', 42)", ()).await.unwrap();
+        db.insert_forge_outbox(
+            patchset,
+            "github",
+            "org/pull",
+            42,
+            Some(&head),
+            "summary",
+            "report",
+            "Pending",
+        )
+        .await
+        .unwrap();
+        let row = db
+            .lock_pending_forge_outbox("github")
+            .await
+            .unwrap()
+            .unwrap();
+        let candidates = db
+            .snapshot_forge_review_candidates("github", "org/pull", 42, &"c".repeat(40))
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        db.supersede_forge_review(candidates[0]).await.unwrap();
+        db.set_forge_outbox_retry_at(row.id, 0, "502 Bad Gateway")
+            .await
+            .unwrap();
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -29740,13 +29965,18 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let released = db.release_embargoed_forge_outbox(ps_id).await.unwrap();
         assert_eq!(released, 1);
 
         let row = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .unwrap()
             .expect("should lock pending row");
@@ -29756,20 +29986,30 @@ mod tests {
         assert_eq!(row.status, "Sending");
         assert!(row.body.contains("No issues found."));
 
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let future_ts = chrono::Utc::now().timestamp() + 60;
         db.set_forge_outbox_retry_at(row.id, future_ts, "502 Bad Gateway")
             .await
             .unwrap();
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let past_ts = chrono::Utc::now().timestamp() - 5;
         db.set_forge_outbox_retry_at(row.id, past_ts, "502 Bad Gateway")
             .await
             .unwrap();
         let retried = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .unwrap()
             .expect("should re-lock after backoff elapsed");
@@ -29777,7 +30017,12 @@ mod tests {
         assert_eq!(retried.retry_count, 2);
 
         db.mark_forge_outbox_sent(retried.id).await.unwrap();
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -29836,7 +30081,7 @@ mod tests {
 
         // Claim the incomplete row so it is in status = 'Sending' (in flight).
         let in_flight = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .unwrap()
             .expect("should claim updated incomplete row");
@@ -29866,7 +30111,7 @@ mod tests {
             .unwrap();
 
         let upgraded = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .unwrap()
             .expect("upgraded completed review should remain claimable");
@@ -30091,14 +30336,24 @@ mod tests {
             .unwrap();
         let outbox_status: String = outbox_rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(outbox_status, "Cancelled");
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Even if an in-flight v3 outbox row failed with 502 and set_forge_outbox_retry_at
         // moved it back to Pending, lock_pending_forge_outbox must cancel it and return None.
         db.set_forge_outbox_retry_at(v3_outbox_id, 0, "502 Bad Gateway")
             .await
             .unwrap();
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Attempting to insert a new forge_outbox entry for v4 (cancelled) or v3 (superseded)
         // is skipped altogether.
@@ -30126,7 +30381,12 @@ mod tests {
             v4_outbox_rows.next().await.unwrap().is_none(),
             "superseded/cancelled v4 should not insert a forge_outbox row"
         );
-        assert!(db.lock_pending_forge_outbox().await.unwrap().is_none());
+        assert!(
+            db.lock_pending_forge_outbox("github")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Meanwhile v5 (the latest version) can enqueue and lock its comment normally.
         db.update_patchset_status(v5, "Reviewed").await.unwrap();
@@ -30143,7 +30403,7 @@ mod tests {
         .await
         .unwrap();
         let locked = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .unwrap()
             .expect("v5 outbox should lock");
@@ -31751,7 +32011,7 @@ mod tests {
         );
 
         let forge_err = db
-            .lock_pending_forge_outbox()
+            .lock_pending_forge_outbox("github")
             .await
             .expect_err("lock_pending_forge_outbox must propagate cursor step errors");
         assert!(
@@ -32652,7 +32912,7 @@ mod tests {
         let db = setup_db().await;
         let mut rows = db.conn.query("PRAGMA user_version", ()).await.unwrap();
         let version: u32 = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
 
         for (table, expected_cols) in [
             (
@@ -38149,7 +38409,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         let range1 = format!("1111111111111111111111111111111111111111..{head1}");
 
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38169,7 +38429,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38185,14 +38445,14 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         .await
         .unwrap();
         assert!(
-            db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
 
         // Different repo with same PR number and head_sha is not matched.
         assert!(
-            !db.has_forge_pr_head_ingested("other-org/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "other-org/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38205,7 +38465,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38214,12 +38474,12 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
         // it remains deduplicated even if main advances (different base_sha, same head_sha).
         db.update_patchset_status(ps_id, "Reviewed").await.unwrap();
         assert!(
-            db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head2)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head2)
                 .await
                 .unwrap()
         );
@@ -38235,7 +38495,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38253,7 +38513,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
                 .await
                 .unwrap();
             assert!(
-                !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+                !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                     .await
                     .unwrap(),
                 "reason {recoverable_reason} should be recoverable"
@@ -38299,7 +38559,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );
@@ -38317,7 +38577,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap(),
             "stale Done fetch_queue row from v1 must be cleared so an unbacked v3 Fetching placeholder is recoverable"
@@ -38382,7 +38642,7 @@ v2: https://lore.kernel.org/linux-mm/grace-b-1@example.org/\n";
             .await
             .unwrap();
         assert!(
-            !db.has_forge_pr_head_ingested("sashiko-dev/sashiko", 500, head1)
+            !db.has_forge_pr_head_ingested("github", "sashiko-dev/sashiko", 500, head1)
                 .await
                 .unwrap()
         );

@@ -375,9 +375,21 @@ pub fn event_label(headers: &HeaderMap) -> &str {
 pub enum ReviewIntent {
     /// The request carries commits that have not been reviewed yet.
     Review,
+    HeadChanged,
+    HeadChangedAndReview,
     /// The forge is reporting a change that leaves the commits untouched,
     /// such as a label, an assignee or a title edit.
     Skip,
+}
+
+impl ReviewIntent {
+    pub fn head_changed(self) -> bool {
+        matches!(self, Self::HeadChanged | Self::HeadChangedAndReview)
+    }
+
+    pub fn requests_review(self) -> bool {
+        matches!(self, Self::Review | Self::HeadChangedAndReview)
+    }
 }
 
 mod github;
@@ -390,6 +402,12 @@ pub enum DeliveryFailure {
 #[async_trait::async_trait]
 pub trait ForgeClient: Send + Sync {
     fn name(&self) -> &str;
+    async fn current_head(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+    ) -> Result<String, String>;
     async fn repositories(&self, checkout: Option<&std::path::Path>) -> Vec<String>;
     async fn open_requests(
         &self,
@@ -596,7 +614,8 @@ impl ForgeProvider for GitHubForge {
         // every one of them to a subscriber. Only these four can leave the
         // head commit different from the last time it was seen.
         match action {
-            "opened" | "reopened" | "synchronize" | "ready_for_review" => ReviewIntent::Review,
+            "synchronize" => ReviewIntent::HeadChangedAndReview,
+            "opened" | "reopened" | "ready_for_review" => ReviewIntent::Review,
             _ => ReviewIntent::Skip,
         }
     }
@@ -884,6 +903,7 @@ pub async fn detect_github_repo_from_git_dir(repo_path: &std::path::Path) -> Opt
 /// Open pull request metadata returned by the GitHub Pulls REST API.
 #[derive(Debug, Clone)]
 pub struct PolledRequest {
+    pub intent: ReviewIntent,
     pub metadata: ForgeMetadata,
     pub updated_at: i64,
 }
@@ -1022,6 +1042,7 @@ pub async fn list_github_open_pull_requests(
         let author = pr["user"]["login"].as_str().map(str::to_string);
 
         out.push(PolledRequest {
+            intent: ReviewIntent::Review,
             metadata: ForgeMetadata {
                 repo_url: Some(clone_url),
                 base_sha,
@@ -2458,9 +2479,18 @@ mod tests {
     }
 
     #[test]
+    fn synchronize_reports_both_revision_change_and_review_request() {
+        let intent = GitHubForge.review_intent("synchronize");
+        assert!(intent.head_changed());
+        assert!(intent.requests_review());
+        assert!(!GitHubForge.review_intent("ready_for_review").head_changed());
+        assert!(!ReviewIntent::HeadChanged.requests_review());
+    }
+
+    #[test]
     fn test_github_review_intent_accepts_commit_changing_actions() {
         let forge = GitHubForge;
-        for action in ["opened", "reopened", "synchronize", "ready_for_review"] {
+        for action in ["opened", "reopened", "ready_for_review"] {
             assert_eq!(
                 forge.review_intent(action),
                 ReviewIntent::Review,

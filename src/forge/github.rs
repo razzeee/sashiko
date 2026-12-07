@@ -122,6 +122,37 @@ impl ForgeClient for GitHubClient {
         super::ForgeProvider::name(&super::GitHubForge)
     }
 
+    async fn current_head(
+        &self,
+        http: &reqwest::Client,
+        repo: &str,
+        number: i64,
+    ) -> Result<String, String> {
+        let repo = super::normalize_github_repo_slug(repo).ok_or("invalid GitHub repository")?;
+        let mut request = http
+            .get(format!(
+                "{}/repos/{repo}/pulls/{number}",
+                self.api_base.trim_end_matches('/')
+            ))
+            .header("User-Agent", "sashiko")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(token) = self.resolve_optional_token(http).await {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        let pr: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+        pr["head"]["sha"]
+            .as_str()
+            .filter(|sha| super::is_valid_git_sha(sha))
+            .map(str::to_owned)
+            .ok_or_else(|| "missing or invalid GitHub pull request head".into())
+    }
+
     async fn repositories(&self, checkout: Option<&Path>) -> Vec<String> {
         if !self.settings.repos.is_empty() {
             let mut seen = HashSet::new();

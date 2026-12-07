@@ -4645,7 +4645,8 @@ async fn forge_webhook(
     // A forge reports far more than new commits, and the base sha it sends
     // moves with the target branch. Reviewing an action that changed only a
     // label would spend a full review re-reading code that did not change.
-    if forge.review_intent(&action) == crate::forge::ReviewIntent::Skip {
+    let intent = forge.review_intent(&action);
+    if intent == crate::forge::ReviewIntent::Skip {
         debug!(
             "{} {} carries no new commits, skipping review",
             forge.name(),
@@ -4697,7 +4698,13 @@ async fn forge_webhook(
         return Err(StatusCode::BAD_REQUEST.into_response());
     }
 
-    ingest_forge_pull_request(&state.db, &state.fetch_sender, forge.name(), metadata)
+    let worker = crate::worker::forge::ForgeWorker::new(
+        state.db.clone(),
+        state.settings.forge.clone(),
+        state.settings.review.max_retries,
+    );
+    worker
+        .receive_change(&state.fetch_sender, forge.name(), intent, metadata)
         .await
         .map_err(|e| {
             error!("{}", e);
@@ -4706,7 +4713,11 @@ async fn forge_webhook(
 
     Ok(Json(serde_json::json!({
         "status": "accepted",
-        "message": format!("{} {} queued for review", forge.name(), action)
+        "message": if intent.requests_review() {
+            format!("{} {} queued for review", forge.name(), action)
+        } else {
+            format!("{} head change acknowledged", forge.name())
+        }
     })))
 }
 

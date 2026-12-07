@@ -1300,7 +1300,7 @@ mod tests {
         let db = Database::new(&settings).await?;
         db.conn
             .execute_batch(
-                "CREATE TABLE patchsets (id INTEGER PRIMARY KEY, author TEXT, date INTEGER, status TEXT);
+                "CREATE TABLE patchsets (id INTEGER PRIMARY KEY, author TEXT, date INTEGER, status TEXT, mr_url TEXT, mr_number INTEGER);
                 CREATE TABLE reviews (
                     id INTEGER PRIMARY KEY,
                     patchset_id INTEGER,
@@ -1316,6 +1316,9 @@ mod tests {
                 );
                 PRAGMA user_version = 11;",
             )
+            .await?;
+        db.conn
+            .execute_batch(include_str!("migrations/010_forge_outbox.sql"))
             .await?;
 
         db.migrate().await?;
@@ -1340,7 +1343,7 @@ mod tests {
 
         let mut version = db.conn.query("PRAGMA user_version", ()).await?;
         let version: u32 = version.next().await?.expect("user version row").get(0)?;
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         Ok(())
     }
 
