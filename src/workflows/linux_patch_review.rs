@@ -75,8 +75,7 @@ pub struct LinuxPatchReviewState {
     /// that pass the selection and disclosure checks.
     pub related_preexisting: crate::related_preexisting::RelatedPreexistingMode,
 
-    /// Target project identifier (e.g. "linux" or "sashiko") used for finding UUID prefixes.
-    pub project: String,
+    pub project: crate::project::ReviewProfile,
 
     /// Transport-agnostic prior-version context (`v1..v(N-1)`) audited by `prior-feedback` shards.
     pub prior_version_context: Option<crate::prior_context::PriorVersionContext>,
@@ -2137,7 +2136,7 @@ fn enrich_verification_evidence(
             map.remove("prior_discussion_context");
         }
     }
-    if !matches!(state.project.as_str(), "gcc" | "gnome") {
+    if state.project.normalizes_commit_trailers() {
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
@@ -3687,7 +3686,7 @@ pub fn apply_post_verification_stage_output(
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
     enrich_post_verification_output(&state.selected_guides, batch, &mut out, stage_lookup);
-    if state.project != "gcc" {
+    if state.project.normalizes_commit_trailers() {
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
@@ -5871,10 +5870,7 @@ mod tests {
 
     #[test]
     fn test_lineage_ids_validators_and_uuid_minting() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         append_stage_items_with_prompts(
             &mut state.all_concerns,
             &[
@@ -6299,10 +6295,7 @@ mod tests {
 
     #[test]
     fn test_sharded_verification_batches_validators_and_multi_shard_reduction() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         let mut concerns = Vec::new();
         for idx in 1..=12 {
             concerns.push(json!({
@@ -6624,10 +6617,7 @@ mod tests {
 
     #[test]
     fn test_enrich_item_provenance_strips_spoofed_llm_prior_attribution() {
-        let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
-            ..Default::default()
-        };
+        let mut state = LinuxPatchReviewState::default();
         append_stage_items_with_prompts(
             &mut state.all_concerns,
             &[json!({
@@ -6682,13 +6672,11 @@ mod tests {
             git_ref: "linus/master".to_string(),
         };
         let state_with_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: Some(threat_model),
             all_concerns: vec![json!({"id": "C1", "description": "bug"})],
             ..Default::default()
         };
         let state_without_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: None,
             all_concerns: vec![json!({"id": "C1", "description": "bug"})],
             ..Default::default()
@@ -6757,7 +6745,6 @@ mod tests {
     async fn test_security_stage_renders_kernel_threat_model_without_bloating_other_stages() {
         let prompts_dir = std::path::Path::new("projects/linux/prompts");
         let state_with_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: Some(crate::threat_model::KernelThreatModel {
                 text: "Remote network peer boundary.".to_string(),
                 commit: "05441d697f7fdeadbeefcafebabe1234567890ab".to_string(),
@@ -6766,7 +6753,6 @@ mod tests {
             ..Default::default()
         };
         let state_without_model = LinuxPatchReviewState {
-            project: "linux".to_string(),
             kernel_threat_model: None,
             ..Default::default()
         };
@@ -6829,7 +6815,6 @@ mod tests {
     #[tokio::test]
     async fn test_cheap_mode_combines_exploratory_stages_and_preserves_provenance() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             cheap_mode: true,
             kernel_threat_model: Some(crate::threat_model::KernelThreatModel {
                 text: "Remote network peer boundary.".to_string(),
@@ -6864,7 +6849,6 @@ mod tests {
 
         // Verify subsetting via --stages + --cheap combines only the requested domains.
         let subset_state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             cheap_mode: true,
             manual_stages: Some(vec!["goal".to_string(), "locking".to_string()]),
             ..Default::default()
@@ -6982,7 +6966,6 @@ mod tests {
         );
 
         let manual_state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             manual_stages: Some(vec!["performance".to_string()]),
             ..Default::default()
         };

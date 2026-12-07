@@ -1223,7 +1223,6 @@ mod tests {
     #[test]
     fn test_build_review_map_sorts_threads_and_computes_stage_bounds() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             selected_guides: vec!["networking.md".to_string()],
             all_concerns: vec![
                 json!({
@@ -1357,7 +1356,6 @@ mod tests {
     #[test]
     fn test_build_review_map_tracks_prior_feedback_lineage_and_resolutions() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "PF1",
@@ -1436,7 +1434,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_marks_missed_vs_also_found_by_sashiko() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1520,7 +1517,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_preserves_addressed_outcome_and_matches_pf() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1596,7 +1592,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_dedups_sashiko_hm_and_matches_fix_phrased_hm() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![
                 json!({
                     "stage": "prior-feedback",
@@ -1649,7 +1644,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_marks_cleared_attribution_as_dismissed_in_verification() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "HM1",
@@ -1683,7 +1677,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_keeps_sashiko_only_linkage_confirmed() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "PF1",
@@ -1729,7 +1722,6 @@ mod tests {
     #[test]
     fn test_enrich_prior_resolutions_contested_pc_with_fresh_dismissal_not_also_found_by_sashiko() {
         let mut state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             prior_resolutions: vec![json!({
                 "stage": "prior-feedback",
                 "prior_id": "HM1",
@@ -1780,7 +1772,6 @@ mod tests {
     #[test]
     fn test_build_prompts_manifest_extracts_maintainer_and_code_notes() {
         let state = LinuxPatchReviewState {
-            project: "linux".to_string(),
             maintainer_notes: "\n\n<maintainer_notes>\n<maintainer_note subsystem=\"General\">\n- rule\n</maintainer_note>\n<maintainer_note subsystem=\"Networking Drivers\">\n- net rule\n</maintainer_note>\n</maintainer_notes>".to_string(),
             code_notes: "\n\n<code_notes set=\"7.3\" revision=\"v6.18\">\n<unit_note unit=\"NETWORKING DRIVERS — drivers/net (part 3)\" reason=\"touched_files\">\n- note\n</unit_note>\n</code_notes>".to_string(),
             ..Default::default()

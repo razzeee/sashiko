@@ -261,6 +261,12 @@ pub enum ReviewProfile {
     Gnome,
 }
 
+impl Default for ReviewProfile {
+    fn default() -> Self {
+        ProjectId::default().into()
+    }
+}
+
 impl From<ProjectId> for ReviewProfile {
     fn from(project: ProjectId) -> Self {
         Self::Project(project)
@@ -286,6 +292,10 @@ impl fmt::Display for ReviewProfile {
 }
 
 impl ReviewProfile {
+    pub(crate) fn normalizes_commit_trailers(self) -> bool {
+        !matches!(self, Self::Project(ProjectId::Gcc) | Self::Gnome)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Project(project) => project.as_str(),

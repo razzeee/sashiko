@@ -520,7 +520,7 @@ impl Worker {
             related_preexisting_selected: Vec::new(),
             related_preexisting_dismissed: Vec::new(),
             related_preexisting_reported: Vec::new(),
-            project: self.project.as_str().to_string(),
+            project: self.project,
             prior_version_context,
             prior_resolutions: Vec::new(),
             all_concerns: Vec::new(),
