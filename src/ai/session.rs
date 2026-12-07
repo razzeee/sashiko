@@ -142,6 +142,13 @@ pub trait LlmSession: Send {
     /// Validates the final response content.
     fn validate(&mut self, response: &AiResponse) -> Result<Self::Output, ValidationError>;
 
+    async fn validate_response(
+        &mut self,
+        response: &AiResponse,
+    ) -> Result<Self::Output, ValidationError> {
+        self.validate(response)
+    }
+
     /// Hook to handle provider errors (e.g. safety blocks, malformed tool calls).
     /// `has_active_tools` reflects whether tool declarations were active on the
     /// failed request (false when tools are disabled or stripped on the final turn).
@@ -549,7 +556,7 @@ impl<'a> SessionRunner<'a> {
             }
 
             // No tool calls: validate response
-            match session.validate(&resp) {
+            match session.validate_response(&resp).await {
                 Result::Ok(output) => {
                     return Ok(SessionResult {
                         output,
