@@ -327,6 +327,11 @@ pub async fn run_worker(
     settings: &Settings,
     progress: Option<&ProgressCallback<'_>>,
 ) -> Result<Value> {
+    if options.project == crate::project::ReviewProfile::Gnome
+        && let Some(stages) = &settings.review.stages
+    {
+        crate::workflows::gnome_patch_review::validate_manual_stages(stages)?;
+    }
     // Handed in, because the process read them once already: nothing here opens
     // the settings file, and nothing here merges an override onto it.
     let concurrency = settings.review.concurrency;

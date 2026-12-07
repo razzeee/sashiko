@@ -188,6 +188,23 @@ pub(super) fn analysis_stage_by_name(name: &str) -> Option<&'static AnalysisStag
     ANALYSIS_STAGES.iter().find(|s| s.name == normalized)
 }
 
+pub(crate) fn validate_manual_stages(stages: &[String]) -> anyhow::Result<()> {
+    if stages.iter().any(|name| {
+        normalize_stage_name(name) == COMBINED_ANALYSIS_STAGE_NAME
+            || analysis_stage_by_name(name).is_some()
+    }) {
+        return Ok(());
+    }
+    let available = ANALYSIS_STAGES
+        .iter()
+        .map(|stage| stage.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::bail!(
+        "No GNOME analysis stage selected. Choose from: {available}, {COMBINED_ANALYSIS_STAGE_NAME}"
+    );
+}
+
 fn consolidation_stage_by_name(name: &str) -> Option<&'static ConsolidationStage> {
     let normalized = normalize_stage_name(name);
     CONSOLIDATION_STAGES
@@ -540,6 +557,14 @@ pub(crate) fn build_gnome_patch_review_workflow_with_effort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_selection_requires_an_analysis_stage() {
+        assert!(validate_manual_stages(&[]).is_err());
+        assert!(validate_manual_stages(&["security".into()]).is_err());
+        assert!(validate_manual_stages(&["stage-implementation".into()]).is_ok());
+        assert!(validate_manual_stages(&[COMBINED_ANALYSIS_STAGE_NAME.into()]).is_ok());
+    }
 
     #[test]
     fn verification_can_disprove_a_raised_concern() {
