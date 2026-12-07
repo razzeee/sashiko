@@ -25,9 +25,9 @@ use crate::workflows::linux_patch_review::{
     VerificationPass, append_stage_dismissed_concerns_with_prompts,
     append_stage_items_with_prompts, apply_planning_stage_output, build_combined_analysis_stage,
     build_stage_efforts_schema, collect_stage_prompts, extra_prompt_paths_for_state,
-    format_planning_feedback, format_verification_stage_feedback, record_verification_output,
-    resolve_combined_stage_effort, resolve_stage_effort, series_context_placeholder,
-    validate_planning_stage_efforts, verify_candidates, with_series_context,
+    format_planning_feedback, record_verification_output, resolve_combined_stage_effort,
+    resolve_stage_effort, series_context_placeholder, validate_planning_stage_efforts,
+    verify_candidates, with_series_context,
 };
 
 use crate::workflows::qemu_patch_review::{
@@ -450,7 +450,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
         .output_format(
             OutputFormat::json()
                 .with_validator(|out, state| verify_candidates(out, state, VerificationPass::Final))
-                .with_feedback_formatter(format_verification_stage_feedback),
+                .with_feedback_formatter(|error| format!("{error} Return findings, inconclusive_concerns and dismissed_concerns arrays. Account for each input ID in a full record with source_ids.")),
         )
         .policy(StagePolicy {
             tools: ToolScope::All,
@@ -672,6 +672,21 @@ mod tests {
         assert!(validate_manual_stages(&["security".into()]).is_err());
         assert!(validate_manual_stages(&["stage-implementation".into()]).is_ok());
         assert!(validate_manual_stages(&[COMBINED_ANALYSIS_STAGE_NAME.into()]).is_ok());
+    }
+
+    #[test]
+    fn verification_requires_full_records_for_existing_dismissals() {
+        let stage = verification_stage_with_effort(1, 0.0, None);
+        let state = LinuxPatchReviewState {
+            all_dismissed_concerns: vec![json!({"id":"D1"})],
+            ..Default::default()
+        };
+        let response = json!({"findings":[], "inconclusive_concerns":[], "dismissed_concerns":[], "dismissed_ids":["D1"]});
+        let error = stage
+            .output_format
+            .validate(&response.to_string(), &state)
+            .unwrap_err();
+        assert!(error.to_string().contains("To dismiss D1"));
     }
 
     #[test]

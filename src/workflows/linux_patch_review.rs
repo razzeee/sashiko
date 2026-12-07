@@ -1361,6 +1361,12 @@ fn validate_verification_source_ids(
         .filter(|id| !accounted.contains(id))
         .collect();
     if !missing.is_empty() {
+        if pass == VerificationPass::Final {
+            return Err(format!(
+                "Missing input IDs: {}. Include each ID in the source_ids of a finding, inconclusive concern or source-backed dismissal.",
+                missing.join(", ")
+            ));
+        }
         return Err(format!(
             "Verification output failed to account for input ID(s): {}. Every input concern (C*) and dismissed_concern (D*) ID must appear in 'source_ids' or 'dismissed_ids'.",
             missing.join(", ")
