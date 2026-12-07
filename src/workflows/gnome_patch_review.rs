@@ -21,18 +21,14 @@ use crate::workflow::{
 use crate::workflows::guard::normalize_stage_name;
 use crate::workflows::linux_patch_review::{
     AnalysisStage, COMBINED_ANALYSIS_SHORT_LABEL, COMBINED_ANALYSIS_STAGE_NAME, ConsolidationStage,
-    LinuxPatchReviewState, PlanningOutput, StageConcernsOutput, VerificationOutput,
-    VerificationPass, append_stage_dismissed_concerns_with_prompts,
-    append_stage_items_with_prompts, apply_planning_stage_output, build_combined_analysis_stage,
-    build_stage_efforts_schema, collect_stage_prompts, extra_prompt_paths_for_state,
-    format_planning_feedback, record_verification_output, resolve_combined_stage_effort,
-    resolve_stage_effort, series_context_placeholder, validate_planning_stage_efforts,
-    verify_candidates, with_series_context,
+    LinuxPatchReviewState, PlanningOutput, VerificationOutput, VerificationPass,
+    apply_planning_stage_output, build_stage_efforts_schema, extra_prompt_paths_for_state,
+    format_planning_feedback, record_verification_output, series_context_placeholder,
+    validate_planning_stage_efforts, verify_candidates, with_series_context,
 };
 
 use crate::workflows::qemu_patch_review::{
-    format_concerns_feedback, format_qemu_inline_findings, format_qemu_report_feedback,
-    validate_concerns_output, validate_qemu_report_format,
+    format_qemu_inline_findings, format_qemu_report_feedback, validate_qemu_report_format,
 };
 
 pub(crate) fn gnome_system_prompt(use_log: bool) -> PromptTemplate<LinuxPatchReviewState> {
@@ -313,93 +309,22 @@ fn planning_stage_with_effort(
         .build()
 }
 
-fn analysis_stage(
-    def: &'static AnalysisStage,
-    max_turns: usize,
-    temperature: f32,
-    reasoning_effort: Option<crate::ai::ReasoningEffort>,
-) -> Box<dyn ExecutableStage<LinuxPatchReviewState>> {
-    let series_context = series_context_placeholder(def.wants_series_context);
-    let mut user_template = PromptTemplate::<LinuxPatchReviewState>::new(format!(
-        "{}{}\n\n{}",
-        def.instruction, series_context, CONCERN_JSON_SCHEMA_EXAMPLE
-    ));
-
-    for guide in def.guides {
-        user_template = user_template.include_file(*guide);
-    }
-
-    let user_template = with_series_context(user_template, def.wants_series_context);
-
-    Box::new(
-        Stage::builder(def.name)
-            .required()
-            .system_prompt(gnome_system_prompt(def.uses_commit_log))
-            .user_prompt(user_template)
-            .output_format(
-                OutputFormat::json()
-                    .with_validator(validate_concerns_output)
-                    .with_feedback_formatter(format_concerns_feedback),
-            )
-            .policy(StagePolicy {
-                tools: ToolScope::All,
-                max_turns,
-                temperature,
-                reasoning_effort,
-                ..Default::default()
-            })
-            .reduce(
-                move |state: &mut LinuxPatchReviewState, out: StageConcernsOutput| {
-                    let prompts = collect_stage_prompts(&state.selected_guides, def.guides);
-                    append_stage_items_with_prompts(
-                        &mut state.all_concerns,
-                        &out.concerns,
-                        def.name,
-                        "General",
-                        &prompts,
-                    );
-                    append_stage_dismissed_concerns_with_prompts(
-                        &mut state.all_dismissed_concerns,
-                        &out.dismissed_concerns,
-                        def.name,
-                        &prompts,
-                    );
-                },
-            )
-            .build(),
-    )
-}
-
 fn resolve_analysis_stages_with_options(
     state: &LinuxPatchReviewState,
     max_turns: usize,
     temperature: f32,
 ) -> Vec<Box<dyn ExecutableStage<LinuxPatchReviewState>>> {
-    let (use_combined, selected_defs) =
-        crate::workflows::linux_patch_review::select_analysis_stages(state, ANALYSIS_STAGES);
-    let mut stages = Vec::new();
-    if use_combined {
-        if !selected_defs.is_empty() {
-            let effort = resolve_combined_stage_effort(state);
-            stages.push(build_combined_analysis_stage(
-                selected_defs,
-                gnome_system_prompt,
-                CONCERN_JSON_SCHEMA_EXAMPLE,
-                false,
-                validate_concerns_output,
-                format_concerns_feedback,
-                max_turns,
-                temperature,
-                effort,
-            ));
-        }
-    } else {
-        for def in selected_defs {
-            let effort = resolve_stage_effort(state, def.name);
-            stages.push(analysis_stage(def, max_turns, temperature, effort));
-        }
-    }
-    stages
+    super::patch_analysis::resolve(
+        &super::patch_analysis::AnalysisProfile {
+            stages: ANALYSIS_STAGES,
+            concern_schema: CONCERN_JSON_SCHEMA_EXAMPLE,
+            system_prompt: gnome_system_prompt,
+            required: true,
+        },
+        state,
+        max_turns,
+        temperature,
+    )
 }
 
 fn verify_revision_citations(

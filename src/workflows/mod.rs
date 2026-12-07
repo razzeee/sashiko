@@ -27,6 +27,7 @@ pub mod linux_scan;
 pub mod llvm_patch_review;
 pub mod notes_agenda;
 pub mod notes_corpus;
+mod patch_analysis;
 pub mod prior_attribution;
 pub mod prior_feedback;
 pub mod qemu_patch_review;
