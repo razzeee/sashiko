@@ -306,6 +306,59 @@ fn resolve_analysis_stages_with_options(
     )
 }
 
+fn verify_revision_citations(
+    item: &serde_json::Value,
+    worktree: &std::path::Path,
+    target: &str,
+    collection: &str,
+    idx: usize,
+) -> Result<(), String> {
+    let parent = format!("{target}^1");
+    let locations = item["locations"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| format!("{collection}[{idx}].locations must contain source evidence"))?;
+    for (index, location) in locations.iter().enumerate() {
+        let revision = if location["side"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
+        {
+            &parent
+        } else {
+            target
+        };
+        crate::worker::location_resolver::validate_citation(worktree, revision, location)
+            .map_err(|error| format!("{collection}[{idx}].locations[{index}]: {error}. Correct the citation or record the concern as inconclusive."))?;
+    }
+    Ok(())
+}
+
+fn citation_check(
+    output: &VerificationOutput,
+    state: &LinuxPatchReviewState,
+) -> Option<crate::workflow::stage::ValidationJob> {
+    if output.findings.is_empty() && output.dismissed_concerns.is_empty() {
+        return None;
+    }
+    let target = state.target_commit_sha.clone();
+    let worktree = state.worktree_path.clone();
+    let records = [
+        ("findings", output.findings.clone()),
+        ("dismissed_concerns", output.dismissed_concerns.clone()),
+    ];
+    Some(Box::new(move || {
+        let path = worktree
+            .as_deref()
+            .ok_or("Missing checkout for source verification")?;
+        for (collection, items) in records {
+            for (idx, item) in items.iter().enumerate() {
+                verify_revision_citations(item, path, &target, collection, idx)?;
+            }
+        }
+        Ok(())
+    }))
+}
+
 fn verification_stage_with_effort(
     max_turns: usize,
     temperature: f32,
@@ -356,6 +409,7 @@ Return ONLY a JSON object with 'findings', 'inconclusive_concerns', and 'dismiss
     );
 
     Stage::builder(VERIFICATION.name)
+        .blocking_validator(citation_check)
         .system_prompt(gnome_system_prompt(true))
         .user_prompt(user_template)
         .output_format(
@@ -463,11 +517,66 @@ pub(crate) fn build_gnome_patch_review_workflow_with_effort(
 mod tests {
     use super::*;
 
-    #[test]
-    fn verification_requires_source_evidence_for_a_finding() {
+    async fn validate_response(
+        stage: &Stage<LinuxPatchReviewState, VerificationOutput>,
+        response: &serde_json::Value,
+        state: &LinuxPatchReviewState,
+    ) -> Result<VerificationOutput, String> {
+        let out = stage.output_format.validate(&response.to_string(), state)?;
+        stage.validate_evidence(&out, state).await?;
+        Ok(out)
+    }
+
+    fn citation_checkout() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::git_cmd::in_dir(repo.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.path().join("meson.build"), "dependency('gio-2.0')\n").unwrap();
+        std::fs::write(
+            repo.path().join("view.c"),
+            "g_clear_signal_handler (&id, model);\n",
+        )
+        .unwrap();
+        git(&["add", "meson.build", "view.c"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "Add dependency",
+        ]);
+        git(&["rm", "meson.build"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "Remove dependency",
+        ]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn verification_requires_source_evidence_for_a_finding() {
         let stage = verification_stage_with_effort(1, 0.0, None);
+        let repo = citation_checkout();
         let state = LinuxPatchReviewState {
             all_concerns: vec![json!({"id":"C1"})],
+            target_commit_sha: "HEAD".into(),
+            worktree_path: Some(repo.path().to_path_buf()),
             ..Default::default()
         };
         let mut response = json!({
@@ -476,22 +585,16 @@ mod tests {
                           "preexisting":false, "locations":[]}],
             "dismissed_concerns":[], "inconclusive_concerns":[]
         });
-        assert!(
-            stage
-                .output_format
-                .validate(&response.to_string(), &state)
-                .is_err()
-        );
+        assert!(validate_response(&stage, &response, &state).await.is_err());
         response["findings"][0]["locations"] = json!([{
             "side":"PARENT", "file":"meson.build", "function_or_symbol":"dependencies",
             "code_snippet":"dependency('gio-2.0')"
         }]);
-        assert!(
-            stage
-                .output_format
-                .validate(&response.to_string(), &state)
-                .is_ok()
-        );
+        assert!(validate_response(&stage, &response, &state).await.is_ok());
+        response["findings"][0]["locations"][0]["side"] = json!("REVISION");
+        assert!(validate_response(&stage, &response, &state).await.is_err());
+        response["findings"][0]["locations"][0]["file"] = json!("absent.c");
+        assert!(validate_response(&stage, &response, &state).await.is_err());
     }
 
     #[test]
@@ -565,17 +668,19 @@ mod tests {
         assert!(error.to_string().contains("To dismiss D1"));
     }
 
-    #[test]
-    fn verification_can_disprove_a_raised_concern() {
+    #[tokio::test]
+    async fn verification_can_disprove_a_raised_concern() {
         let stage = verification_stage_with_effort(1, 0.0, None);
+        let repo = citation_checkout();
         let mut state = LinuxPatchReviewState {
+            worktree_path: Some(repo.path().to_path_buf()),
+            target_commit_sha: "HEAD".into(),
             all_concerns: vec![json!({"id": "C1", "description": "Callback after teardown"})],
             ..Default::default()
         };
         let shorthand = json!({"findings":[], "inconclusive_concerns":[], "dismissed_concerns":[], "dismissed_ids":["C1"]});
-        let error = stage
-            .output_format
-            .validate(&shorthand.to_string(), &state)
+        let error = validate_response(&stage, &shorthand, &state)
+            .await
             .unwrap_err();
         assert!(error.to_string().contains("To dismiss C1"));
         let response = json!({
@@ -587,10 +692,15 @@ mod tests {
                                "side":"REVISION","code_snippet":"g_clear_signal_handler (&id, model);"}]
             }]
         });
-        let output = stage
-            .output_format
-            .validate(&response.to_string(), &state)
-            .unwrap();
+        let mut unsupported = response.clone();
+        unsupported["dismissed_concerns"][0]["locations"][0]["code_snippet"] =
+            json!("missing_excerpt();");
+        assert!(
+            validate_response(&stage, &unsupported, &state)
+                .await
+                .is_err()
+        );
+        let output = validate_response(&stage, &response, &state).await.unwrap();
         (stage.reducer)(&mut state, output);
         assert!(state.findings.is_empty());
         assert!(state.inconclusive_concerns.is_empty());

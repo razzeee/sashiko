@@ -109,6 +109,9 @@ pub type StageReducer<S, T> = Arc<dyn Fn(&mut S, T) + Send + Sync>;
 /// Conditional predicate determining whether a stage should be evaluated.
 pub type StageCondition<S> = Arc<dyn Fn(&S) -> bool + Send + Sync>;
 
+pub(crate) type ValidationJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type BlockingValidator<S, T> = fn(&T, &S) -> Option<ValidationJob>;
+
 /// A declarative workflow stage with typed output `T` and state reduction.
 pub struct Stage<S, T> {
     pub name: &'static str,
@@ -117,6 +120,7 @@ pub struct Stage<S, T> {
     pub output_format: OutputFormat<S, T>,
     pub policy: StagePolicy,
     pub reducer: StageReducer<S, T>,
+    blocking_validator: Option<BlockingValidator<S, T>>,
     pub skip_if: Option<StageCondition<S>>,
     /// A required stage aborts its parallel batch on failure even under
     /// `ParallelPolicy::BestEffort`, so its output is never silently lost.
@@ -124,6 +128,24 @@ pub struct Stage<S, T> {
 }
 
 impl<S: 'static, T: 'static> Stage<S, T> {
+    pub(crate) fn validate_evidence(
+        &self,
+        output: &T,
+        state: &S,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let job = self
+            .blocking_validator
+            .and_then(|prepare| prepare(output, state));
+        async move {
+            if let Some(job) = job {
+                tokio::task::spawn_blocking(job)
+                    .await
+                    .map_err(|error| error.to_string())??;
+            }
+            Ok(())
+        }
+    }
+
     /// Creates a builder for a stage with a given name.
     pub fn builder(name: &'static str) -> StageBuilder<S, T> {
         StageBuilder::new(name)
@@ -138,6 +160,7 @@ pub struct StageBuilder<S, T> {
     output_format: Option<OutputFormat<S, T>>,
     policy: StagePolicy,
     reducer: Option<StageReducer<S, T>>,
+    blocking_validator: Option<BlockingValidator<S, T>>,
     skip_if: Option<StageCondition<S>>,
     required: bool,
 }
@@ -151,9 +174,15 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             output_format: None,
             policy: StagePolicy::default(),
             reducer: None,
+            blocking_validator: None,
             skip_if: None,
             required: false,
         }
+    }
+
+    pub(crate) fn blocking_validator(mut self, validator: BlockingValidator<S, T>) -> Self {
+        self.blocking_validator = Some(validator);
+        self
     }
 
     /// Sets the system prompt template.
@@ -252,6 +281,7 @@ impl<S: 'static, T: 'static> StageBuilder<S, T> {
             output_format,
             policy: self.policy,
             reducer,
+            blocking_validator: self.blocking_validator,
             skip_if: self.skip_if,
             required: self.required,
         }
@@ -408,6 +438,18 @@ impl<'a, S: Send + Sync + 'static, T: DeserializeOwned + Send + 'static> LlmSess
             Ok(parsed) => Ok(parsed),
             Err(violation) => Err(ValidationError::FormatViolation(violation)),
         }
+    }
+
+    async fn validate_response(
+        &mut self,
+        response: &AiResponse,
+    ) -> Result<Self::Output, ValidationError> {
+        let output = self.validate(response)?;
+        self.stage
+            .validate_evidence(&output, self.state)
+            .await
+            .map_err(ValidationError::FormatViolation)?;
+        Ok(output)
     }
 
     fn handle_provider_error(
