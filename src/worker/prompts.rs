@@ -1839,7 +1839,7 @@ mod tests {
                 } else if last_user.contains("# Verification and severity estimation")
                     || last_user.contains("# Consolidate, classify, and verify concerns")
                 {
-                    r#"{"findings": [{"source_ids": ["C1"], "problem": "some issue", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
+                    r#"{"findings": [{"source_ids": ["C1"], "problem": "some issue", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": [{"file":"foo.c", "function_or_symbol":"x", "side":"REVISION", "code_snippet":"int x;"}]}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
                 } else {
                     r#"{"concerns": [], "dismissed_concerns": []}"#
                 };
@@ -1865,6 +1865,30 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let prompts_dir = temp_dir.path().join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
+
+        std::fs::write(temp_dir.path().join("foo.c"), "int x;\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "foo.c"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "Add foo.c",
+            ],
+        ] {
+            assert!(
+                crate::git_cmd::in_dir(temp_dir.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
 
         for project in [
             ProjectId::Linux.into(),
@@ -1896,7 +1920,7 @@ mod tests {
             let patchset = serde_json::json!({
                 "id": 1,
                 "patch_index": 1,
-                "patches": [{"index": 1, "diff": "diff --git a/foo.c b/foo.c\n+int x;", "commit_id": "sha1"}]
+                "patches": [{"index": 1, "diff": "diff --git a/foo.c b/foo.c\n+int x;", "commit_id": "HEAD"}]
             });
 
             let res = worker

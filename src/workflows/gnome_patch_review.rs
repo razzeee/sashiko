@@ -559,6 +559,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verification_requires_source_evidence_for_a_finding() {
+        let stage = verification_stage_with_effort(1, 0.0, None);
+        let state = LinuxPatchReviewState {
+            all_concerns: vec![json!({"id":"C1"})],
+            ..Default::default()
+        };
+        let mut response = json!({
+            "findings": [{"source_ids":["C1"], "problem":"Removed dependency",
+                          "severity":"Unknown", "severity_explanation":"The target still needs it.",
+                          "preexisting":false, "locations":[]}],
+            "dismissed_concerns":[], "inconclusive_concerns":[]
+        });
+        assert!(
+            stage
+                .output_format
+                .validate(&response.to_string(), &state)
+                .is_err()
+        );
+        response["findings"][0]["locations"] = json!([{
+            "side":"PARENT", "file":"meson.build", "function_or_symbol":"dependencies",
+            "code_snippet":"dependency('gio-2.0')"
+        }]);
+        assert!(
+            stage
+                .output_format
+                .validate(&response.to_string(), &state)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn manual_selection_requires_an_analysis_stage() {
         assert!(validate_manual_stages(&[]).is_err());
         assert!(validate_manual_stages(&["security".into()]).is_err());

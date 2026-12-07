@@ -1114,6 +1114,11 @@ pub(super) fn verify_candidates(
 ) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
         validate_finding_object(finding, idx)?;
+        if pass == VerificationPass::Final && !has_valid_proof_location(finding) {
+            return Err(format!(
+                "findings[{idx}] needs a source location with a file, function_or_symbol, side, and code_snippet proving the defect. If the source cannot establish it, record an inconclusive concern and the evidence needed."
+            ));
+        }
     }
 
     for (idx, inconclusive_concern) in output.inconclusive_concerns.iter().enumerate() {
