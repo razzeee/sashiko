@@ -283,6 +283,9 @@ fn planning_stage_with_effort(
                 return Err(format!("Unknown optional stage {name:?}. Choose from {optional_list}, or return an empty relevant_stages list."));
             }
             if dynamic_effort {
+                for (stage, effort) in &out.stage_efforts {
+                    if !matches!(effort.as_str(), "medium" | "high") { return Err(format!("stage_efforts[{stage:?}] must be medium or high; received {effort:?}.")); }
+                }
                 validate_planning_stage_efforts(analysis_stage_by_name, out)?;
                 let missing: Vec<_> = ANALYSIS_STAGES.iter().filter(|stage| !stage.optional || out.relevant_stages.iter().any(|name| name == stage.name)).filter(|stage| !out.stage_efforts.contains_key(stage.name)).map(|stage| stage.name).collect();
                 if !missing.is_empty() { return Err(format!("Missing stage_efforts for {}. Assign medium or high to each planned stage.",missing.join(", "))); }
@@ -727,6 +730,17 @@ mod tests {
         for missing in ["implementation", "execution-flow", "interface"] {
             assert!(error.contains(missing));
         }
+    }
+
+    #[test]
+    fn dynamic_planning_rejects_low_effort() {
+        let stage = planning_stage_with_effort(0.0, Some(crate::ai::EffortMode::Dynamic));
+        let response = json!({"relevant_stages":[],"stage_efforts":{"goal":"low","implementation":"medium","execution-flow":"high"}});
+        let error = stage
+            .output_format
+            .validate(&response.to_string(), &Default::default())
+            .unwrap_err();
+        assert!(error.contains("goal") && error.contains("medium or high"));
     }
 
     #[test]
