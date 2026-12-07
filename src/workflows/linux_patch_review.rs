@@ -1114,10 +1114,32 @@ pub(super) fn verify_candidates(
 ) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
         validate_finding_object(finding, idx)?;
-        if pass == VerificationPass::Final && !has_valid_proof_location(finding) {
-            return Err(format!(
-                "findings[{idx}] needs a source location with a file, function_or_symbol, side, and code_snippet proving the defect. If the source cannot establish it, record an inconclusive concern and the evidence needed."
-            ));
+        if pass == VerificationPass::Final {
+            let worktree = state
+                .worktree_path
+                .as_deref()
+                .ok_or("Missing checkout for source verification")?;
+            let parent = format!("{}^1", state.target_commit_sha);
+            let all_cited = finding["locations"].as_array().is_some_and(|locations| {
+                locations.iter().all(|loc| {
+                    let revision = if loc["side"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
+                    {
+                        &parent
+                    } else {
+                        &state.target_commit_sha
+                    };
+                    crate::worker::location_resolver::citation_matches_revision(
+                        worktree, revision, loc,
+                    )
+                })
+            });
+            if !all_cited || !has_valid_proof_location(finding) {
+                return Err(format!(
+                    "findings[{idx}] needs a file, symbol, side and verbatim source excerpt. Check each excerpt against the file on the cited side. If source inspection cannot establish the defect, record an inconclusive concern and the evidence needed."
+                ));
+            }
         }
     }
 

@@ -555,8 +555,43 @@ mod tests {
     #[test]
     fn verification_requires_source_evidence_for_a_finding() {
         let stage = verification_stage_with_effort(1, 0.0, None);
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::git_cmd::in_dir(repo.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.path().join("meson.build"), "dependency('gio-2.0')\n").unwrap();
+        git(&["add", "meson.build"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "Add dependency",
+        ]);
+        git(&["rm", "meson.build"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "Remove dependency",
+        ]);
         let state = LinuxPatchReviewState {
             all_concerns: vec![json!({"id":"C1"})],
+            target_commit_sha: "HEAD".into(),
+            worktree_path: Some(repo.path().to_path_buf()),
             ..Default::default()
         };
         let mut response = json!({
@@ -580,6 +615,20 @@ mod tests {
                 .output_format
                 .validate(&response.to_string(), &state)
                 .is_ok()
+        );
+        response["findings"][0]["locations"][0]["side"] = json!("REVISION");
+        assert!(
+            stage
+                .output_format
+                .validate(&response.to_string(), &state)
+                .is_err()
+        );
+        response["findings"][0]["locations"][0]["file"] = json!("absent.c");
+        assert!(
+            stage
+                .output_format
+                .validate(&response.to_string(), &state)
+                .is_err()
         );
     }
 
