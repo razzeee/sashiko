@@ -26,7 +26,7 @@ use sashiko::local_review::{
     result_failed_stages, result_has_high_or_critical_findings, result_is_incomplete,
     run_git_review, run_worker_from_stdin,
 };
-use sashiko::project::ProjectId;
+use sashiko::project::{ProjectId, ReviewProfile};
 use sashiko::prompt_bundle;
 use sashiko::related_preexisting::RelatedPreexistingMode;
 #[cfg(feature = "server")]
@@ -96,7 +96,7 @@ struct Cli {
     ///
     /// Global, so it means the same thing wherever it is typed.
     #[arg(long, global = true, env = "SASHIKO_PROJECT")]
-    project: Option<ProjectId>,
+    project: Option<ReviewProfile>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -783,13 +783,53 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     // Resolved once, before anything dispatches on it, so the flag, the
     // environment and the settings file cannot be read in a different order by
     // two different code paths.
-    let project = effective_project(
+    let profile = effective_project(
         cli.project,
         settings_result.as_ref().ok().and_then(|s| s.project.kind),
     )?;
+    if let Some(Commands::Review {
+        input,
+        baseline,
+        report_preexisting,
+        report_related_preexisting,
+        related_preexisting_min_severity,
+        custom_prompt,
+        prompts,
+        format,
+        agent,
+        color,
+        ..
+    }) = &cli.command
+    {
+        let settings =
+            settings_result.map_err(|e| format_settings_load_error(&settings_path, &e))?;
 
+        let related_preexisting = related_preexisting_mode(
+            profile,
+            *report_related_preexisting,
+            *related_preexisting_min_severity,
+        )?;
+        return handle_review_command(
+            profile,
+            input.clone(),
+            baseline.clone(),
+            settings,
+            *report_preexisting,
+            related_preexisting,
+            custom_prompt.clone(),
+            resolve_prompts_path(prompts.clone(), profile)?,
+            *format,
+            *agent,
+            *color,
+        )
+        .await;
+    }
+    let ReviewProfile::Project(project) = profile else {
+        return Err("the GNOME profile supports local review only; run sashiko review --project gnome in the target checkout".into());
+    };
     if let Some(command) = &cli.command {
         match command {
+            Commands::Review { .. } => unreachable!("local review returned above"),
             Commands::Init {
                 path,
                 force,
@@ -815,44 +855,6 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             // What this arm passes down, and no more: --settings was read above,
             // before dispatch, and the flags that shadow the settings were
             // merged onto them there.
-            Commands::Review {
-                input,
-                baseline,
-                report_preexisting,
-                report_related_preexisting,
-                related_preexisting_min_severity,
-                custom_prompt,
-                prompts,
-                format,
-                agent,
-                color,
-                ..
-            } => {
-                // The settings themselves, not the path they came from: a review
-                // does not read them again.
-                let settings =
-                    settings_result.map_err(|e| format_settings_load_error(&settings_path, &e))?;
-
-                let related_preexisting = related_preexisting_mode(
-                    project,
-                    *report_related_preexisting,
-                    *related_preexisting_min_severity,
-                )?;
-                return handle_review_command(
-                    project,
-                    input.clone(),
-                    baseline.clone(),
-                    settings,
-                    *report_preexisting,
-                    related_preexisting,
-                    custom_prompt.clone(),
-                    resolve_prompts_path(prompts.clone(), project)?,
-                    *format,
-                    *agent,
-                    *color,
-                )
-                .await;
-            }
             Commands::Scan {
                 paths,
                 git_ref,
@@ -924,7 +926,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let result = run_worker_from_stdin(
                     WorkerOptions {
-                        project,
+                        project: project.into(),
                         baseline: baseline.clone(),
                         prompts: resolve_prompts_path(prompts.clone(), project)?,
                         review_patch_index: *review_patch_index,
@@ -2211,23 +2213,23 @@ fn handle_init_command(
 /// asking to run one project against another one's state. Refusing is cheap;
 /// noticing afterwards is not.
 fn effective_project(
-    requested: Option<ProjectId>,
+    requested: Option<ReviewProfile>,
     configured: Option<ProjectId>,
-) -> Result<ProjectId, String> {
-    match (requested, configured) {
+) -> Result<ReviewProfile, String> {
+    match (requested, configured.map(ReviewProfile::from)) {
         (Some(flag), Some(configured)) if flag != configured => Err(format!(
             "--project {flag} disagrees with the loaded settings, which are for {configured}; \
              point at the settings for {flag} or drop the flag"
         )),
         (Some(flag), _) => Ok(flag),
         (None, Some(configured)) => Ok(configured),
-        (None, None) => Ok(ProjectId::default()),
+        (None, None) => Ok(ProjectId::default().into()),
     }
 }
 
 fn resolve_prompts_path(
     path: Option<PathBuf>,
-    project: ProjectId,
+    project: impl Into<ReviewProfile>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Some(path) = path {
         return Ok(path);
@@ -2339,7 +2341,7 @@ fn watch_for_resize(
 }
 
 struct ProgressState {
-    project: ProjectId,
+    project: ReviewProfile,
     patches: std::collections::BTreeMap<i64, PatchState>,
     design: Option<PatchState>,
     /// The status each patch was last reported with, so the appending display
@@ -2369,7 +2371,7 @@ struct ProgressState {
 
 /// Display label for a stage. Held in the stage tables so that adding a stage
 /// needs no edit here.
-fn stage_short_name(project: ProjectId, stage: &str) -> &'static str {
+fn stage_short_name(project: ReviewProfile, stage: &str) -> &'static str {
     sashiko::workflows::design_assessment::design_stage_short_label(stage)
         .or_else(|| sashiko::workflows::stage_short_label(project, stage))
         .unwrap_or("Unknown")
@@ -2617,7 +2619,7 @@ fn on_stderr(
 /// Describes what a patch is doing. `with_turns` adds the turn counter, which
 /// changes on every model call and so is only of use to a display that draws
 /// over what it said last.
-fn status_label(project: ProjectId, p: &PatchState, with_turns: bool) -> String {
+fn status_label(project: ReviewProfile, p: &PatchState, with_turns: bool) -> String {
     match &p.status {
         PatchStatus::Queued => "Queued".to_string(),
         PatchStatus::PreScreening => "Pre-screening guides...".to_string(),
@@ -2941,7 +2943,7 @@ fn paint_progress(state: &mut ProgressState, out: &mut impl WriteColor) -> std::
 }
 
 fn paint_progress_row(
-    project: ProjectId,
+    project: ReviewProfile,
     prefix: &str,
     p: &PatchState,
     row: usize,
@@ -2999,7 +3001,7 @@ fn paint_progress_row(
 /// to, plus the consolidation stages that always follow; before it resolves,
 /// assume every stage, which is where a review with no `--stages` and a generous
 /// planner ends up anyway.
-fn patch_stage_total(project: ProjectId, p: &PatchState) -> usize {
+fn patch_stage_total(project: ReviewProfile, p: &PatchState) -> usize {
     // Once a patch is done, what it ran is all it was ever going to run. The
     // workflow leaves by an early exit whenever a stage empties the concern
     // list, and the consolidation stages after that point never run, though
@@ -3036,7 +3038,7 @@ fn calculate_progress_metrics(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_review_command(
-    project: ProjectId,
+    project: ReviewProfile,
     input: String,
     baseline: Option<String>,
     mut settings: Settings,
@@ -3063,7 +3065,9 @@ async fn handle_review_command(
     // these settings before dispatch.
     settings.git.repository_path = repo_path.to_string_lossy().into_owned();
 
-    if sashiko::maintainers::get_global_maintainers().is_none() {
+    if let ReviewProfile::Project(project) = project
+        && sashiko::maintainers::get_global_maintainers().is_none()
+    {
         let idx = sashiko::maintainers::MaintainersIndex::load_for_project(project, &repo_path);
         if idx.is_ready_for_reconcile() {
             sashiko::maintainers::init_global_maintainers(idx);
@@ -4129,14 +4133,14 @@ fn print_review_result(
 /// on another project is an error rather than a review that silently
 /// reports nothing.
 fn related_preexisting_mode(
-    project: ProjectId,
+    project: ReviewProfile,
     requested: bool,
     min_severity: sashiko::db::SeverityFloor,
 ) -> Result<RelatedPreexistingMode, String> {
     if !requested {
         return Ok(RelatedPreexistingMode::Disabled);
     }
-    if project != ProjectId::Linux {
+    if project != ProjectId::Linux.into() {
         return Err(format!(
             "--report-related-preexisting is only supported for --project linux, not {}",
             project.as_str()
@@ -4319,7 +4323,9 @@ fn write_review_result(
         .is_some_and(|items| !items.is_empty());
 
     if patch_findings.is_empty() && !result_is_incomplete(result) {
-        let msg = if has_preexisting {
+        let msg = if review.get("unverified").is_some() {
+            "\nNo verified patch findings.\n"
+        } else if has_preexisting {
             no_patch_findings_message(true)
         } else if has_design_concerns {
             "\nNo bug findings.\n"
@@ -4341,6 +4347,17 @@ fn write_review_result(
     }
 
     write_related_preexisting(out, review)?;
+    if let Some(items) = review.get("unverified").and_then(Value::as_array) {
+        for item in items {
+            writeln!(
+                out,
+                "\nUnverified (patch {}): {}\nEvidence needed: {}",
+                item["patch_index"],
+                item["description"].as_str().unwrap_or_default(),
+                item["evidence_needed"].as_str().unwrap_or_default()
+            )?;
+        }
+    }
     write_design_assessment(out, review)?;
 
     if let Some(inline) = result.get("inline_review").and_then(|v| v.as_str())
@@ -5768,7 +5785,7 @@ mod tests {
 
     fn progress_state(display: OutputStream) -> ProgressState {
         ProgressState {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             patches: std::collections::BTreeMap::new(),
             design: None,
             last_status: std::collections::BTreeMap::new(),
@@ -6428,35 +6445,41 @@ mod tests {
         p.active_stage_turns.insert("locking".to_string(), 3);
 
         assert_eq!(
-            status_label(ProjectId::Linux, &p, true),
+            status_label(ProjectId::Linux.into(), &p, true),
             "Locking & Sync (turn 3)"
         );
-        assert_eq!(status_label(ProjectId::Linux, &p, false), "Locking & Sync");
+        assert_eq!(
+            status_label(ProjectId::Linux.into(), &p, false),
+            "Locking & Sync"
+        );
 
         // A repainting frame still leads with the busiest stage, since the counter
         // it shows says why that one leads. Security overtakes locking here.
         p.active_stages.insert("security".to_string());
         p.active_stage_turns.insert("security".to_string(), 9);
         assert_eq!(
-            status_label(ProjectId::Linux, &p, true),
+            status_label(ProjectId::Linux.into(), &p, true),
             "Security Audit (turn 9) (+1 stages)"
         );
 
         // Without the counter the set's own order decides, so the line holds still
         // while the counters move underneath it.
         assert_eq!(
-            status_label(ProjectId::Linux, &p, false),
+            status_label(ProjectId::Linux.into(), &p, false),
             "Locking & Sync (+1 stages)"
         );
         p.active_stage_turns.insert("locking".to_string(), 40);
         assert_eq!(
-            status_label(ProjectId::Linux, &p, false),
+            status_label(ProjectId::Linux.into(), &p, false),
             "Locking & Sync (+1 stages)"
         );
 
         // It changes when the set changes, which is what the line is for.
         p.active_stages.remove("locking");
-        assert_eq!(status_label(ProjectId::Linux, &p, false), "Security Audit");
+        assert_eq!(
+            status_label(ProjectId::Linux.into(), &p, false),
+            "Security Audit"
+        );
     }
 
     #[test]
@@ -6467,7 +6490,7 @@ mod tests {
             preliminary_stages: preliminary,
             ..patch_state(PatchStatus::Reviewing)
         };
-        let total = |p: &PatchState| patch_stage_total(ProjectId::Linux, p);
+        let total = |p: &PatchState| patch_stage_total(ProjectId::Linux.into(), p);
 
         // A full review: the pre-screen and the planner both ran, and the fan-out
         // has not resolved yet, so assume the rest of them.
@@ -6487,7 +6510,10 @@ mod tests {
 
         done.status = PatchStatus::Failed;
         assert_eq!(total(&done), 4);
-        assert_eq!(status_label(ProjectId::Linux, &done, false), "Incomplete");
+        assert_eq!(
+            status_label(ProjectId::Linux.into(), &done, false),
+            "Incomplete"
+        );
     }
 
     #[test]
@@ -6501,26 +6527,26 @@ mod tests {
     fn test_project_defaults_to_linux_when_nothing_names_one() {
         // An existing deployment passes no flag and has no kind in its
         // settings, and must keep getting the kernel behaviour.
-        assert_eq!(effective_project(None, None), Ok(ProjectId::Linux));
+        assert_eq!(effective_project(None, None), Ok(ProjectId::Linux.into()));
     }
 
     #[test]
     fn test_project_flag_and_settings_are_each_enough_alone() {
         assert_eq!(
-            effective_project(Some(ProjectId::Sashiko), None),
-            Ok(ProjectId::Sashiko)
+            effective_project(Some(ProjectId::Sashiko.into()), None),
+            Ok(ProjectId::Sashiko.into())
         );
         assert_eq!(
             effective_project(None, Some(ProjectId::Sashiko)),
-            Ok(ProjectId::Sashiko)
+            Ok(ProjectId::Sashiko.into())
         );
     }
 
     #[test]
     fn test_project_flag_wins_when_the_settings_agree() {
         assert_eq!(
-            effective_project(Some(ProjectId::Linux), Some(ProjectId::Linux)),
-            Ok(ProjectId::Linux)
+            effective_project(Some(ProjectId::Linux.into()), Some(ProjectId::Linux)),
+            Ok(ProjectId::Linux.into())
         );
     }
 
@@ -6529,7 +6555,8 @@ mod tests {
         // The settings file is what names the database, the git tree and the
         // port. Letting the flag win here would run one project against
         // another one's state, so neither side wins and the run stops.
-        let err = effective_project(Some(ProjectId::Sashiko), Some(ProjectId::Linux)).unwrap_err();
+        let err =
+            effective_project(Some(ProjectId::Sashiko.into()), Some(ProjectId::Linux)).unwrap_err();
         assert!(err.contains("sashiko"), "{err}");
         assert!(err.contains("linux"), "{err}");
     }
@@ -6538,13 +6565,13 @@ mod tests {
     fn test_project_is_accepted_wherever_it_is_typed() {
         // Global, so it parses before a subcommand, after one, and with none.
         let bare = Cli::try_parse_from(["sashiko", "--project", "sashiko"]).unwrap();
-        assert_eq!(bare.project, Some(ProjectId::Sashiko));
+        assert_eq!(bare.project, Some(ProjectId::Sashiko.into()));
 
         let before = Cli::try_parse_from(["sashiko", "--project", "sashiko", "review"]).unwrap();
-        assert_eq!(before.project, Some(ProjectId::Sashiko));
+        assert_eq!(before.project, Some(ProjectId::Sashiko.into()));
 
         let after = Cli::try_parse_from(["sashiko", "review", "--project", "sashiko"]).unwrap();
-        assert_eq!(after.project, Some(ProjectId::Sashiko));
+        assert_eq!(after.project, Some(ProjectId::Sashiko.into()));
 
         let absent = Cli::try_parse_from(["sashiko", "review"]).unwrap();
         assert_eq!(absent.project, None);
@@ -6602,16 +6629,17 @@ mod tests {
     fn test_related_preexisting_mode_is_linux_only() {
         use sashiko::db::SeverityFloor;
         assert_eq!(
-            related_preexisting_mode(ProjectId::Sashiko, false, SeverityFloor::High),
+            related_preexisting_mode(ProjectId::Sashiko.into(), false, SeverityFloor::High),
             Ok(RelatedPreexistingMode::Disabled)
         );
         assert_eq!(
-            related_preexisting_mode(ProjectId::Linux, true, SeverityFloor::Medium),
+            related_preexisting_mode(ProjectId::Linux.into(), true, SeverityFloor::Medium),
             Ok(RelatedPreexistingMode::Enabled {
                 min_severity: SeverityFloor::Medium
             })
         );
-        let err = related_preexisting_mode(ProjectId::Qemu, true, SeverityFloor::High).unwrap_err();
+        let err = related_preexisting_mode(ProjectId::Qemu.into(), true, SeverityFloor::High)
+            .unwrap_err();
         assert!(err.contains("only supported for --project linux"), "{err}");
     }
 

@@ -74,7 +74,8 @@ pub fn prompt_bundle_revision() -> &'static str {
 /// file is absent, which is deliberate for an optional guide but would turn a
 /// project with no prompts at all into a review that runs with an empty system
 /// prompt and reports nothing.
-pub fn project_prompts_path(project: ProjectId) -> Result<PathBuf> {
+pub fn project_prompts_path(profile: impl Into<crate::project::ReviewProfile>) -> Result<PathBuf> {
+    let project = profile.into();
     let root = install_prompt_bundle(false)?;
     let path = root.join(project.prompt_dir());
     if !path.is_dir() {

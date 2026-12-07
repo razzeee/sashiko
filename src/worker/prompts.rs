@@ -52,7 +52,7 @@ impl ClassifyAiError for ReviewError {
     }
 }
 
-use crate::project::ProjectId;
+use crate::project::{ProjectId, ReviewProfile};
 use crate::workflow::{WorkflowEngine, WorkflowEnv, WorkflowEvent};
 use crate::workflows::binutils_gdb_patch_review::{
     binutils_gdb_system_prompt, build_binutils_gdb_patch_review_workflow_with_effort,
@@ -62,6 +62,9 @@ use crate::workflows::e2fsprogs_patch_review::{
 };
 use crate::workflows::gcc_patch_review::{
     build_gcc_patch_review_workflow_with_effort, gcc_system_prompt,
+};
+use crate::workflows::gnome_patch_review::{
+    build_gnome_patch_review_workflow_with_effort, gnome_system_prompt,
 };
 use crate::workflows::linux_patch_review::{
     LinuxPatchReviewState, build_linux_patch_review_workflow_with_effort, linux_system_prompt,
@@ -183,7 +186,7 @@ fn select_maintainer_notes(prompts_dir: &std::path::Path, diff: &str) -> String 
 
 #[derive(Clone, Debug)]
 pub struct WorkerConfig {
-    pub project: ProjectId,
+    pub project: ReviewProfile,
     pub max_input_tokens: usize,
     pub max_interactions: usize,
     pub temperature: f32,
@@ -246,7 +249,7 @@ impl PromptRegistry {
 }
 
 pub struct Worker {
-    project: ProjectId,
+    project: ReviewProfile,
     provider: Arc<dyn AiProvider>,
     tools: Arc<ToolBox>,
     prompts: PromptRegistry,
@@ -431,18 +434,19 @@ impl Worker {
         };
 
         let follow_up_series_context = match self.project {
-            ProjectId::Linux
-            | ProjectId::Gcc
-            | ProjectId::Qemu
-            | ProjectId::Zephyr
-            | ProjectId::E2fsprogs
-            | ProjectId::Llvm
-            | ProjectId::BinutilsGdb => build_follow_up_series_context(
+            ReviewProfile::Project(ProjectId::Linux)
+            | ReviewProfile::Project(ProjectId::Gcc)
+            | ReviewProfile::Project(ProjectId::Qemu)
+            | ReviewProfile::Gnome
+            | ReviewProfile::Project(ProjectId::Zephyr)
+            | ReviewProfile::Project(ProjectId::E2fsprogs)
+            | ReviewProfile::Project(ProjectId::Llvm)
+            | ReviewProfile::Project(ProjectId::BinutilsGdb) => build_follow_up_series_context(
                 self.series_range.as_deref(),
                 &patchset,
                 &target_commit_sha,
             ),
-            ProjectId::Sashiko => build_sashiko_series_context(
+            ReviewProfile::Project(ProjectId::Sashiko) => build_sashiko_series_context(
                 self.series_range.as_deref(),
                 &patchset,
                 &target_commit_sha,
@@ -463,21 +467,26 @@ impl Worker {
         };
         let maintainer_notes =
             select_maintainer_notes(&self.prompts.base_dir, &target_commit_diff_only);
-        let kernel_threat_model = if self.project == ProjectId::Linux {
+        let kernel_threat_model = if self.project == ReviewProfile::Project(ProjectId::Linux) {
             crate::threat_model::KernelThreatModel::load(worktree_path).await
         } else {
             None
         };
-        let fixes_analysis = crate::worker::fixes_check::analyze_fixes_for_commit(
-            self.project,
-            worktree_path,
-            &baseline_sha,
-            &target_commit_sha,
-            self.series_range.as_deref(),
-            &target_commit_diff,
-            &target_commit_diff_only,
-        )
-        .await;
+        let fixes_analysis = match self.project {
+            ReviewProfile::Gnome => Default::default(),
+            ReviewProfile::Project(project) => {
+                crate::worker::fixes_check::analyze_fixes_for_commit(
+                    project,
+                    worktree_path,
+                    &baseline_sha,
+                    &target_commit_sha,
+                    self.series_range.as_deref(),
+                    &target_commit_diff,
+                    &target_commit_diff_only,
+                )
+                .await
+            }
+        };
 
         let mut state = LinuxPatchReviewState {
             ps_id,
@@ -511,7 +520,7 @@ impl Worker {
             related_preexisting_selected: Vec::new(),
             related_preexisting_dismissed: Vec::new(),
             related_preexisting_reported: Vec::new(),
-            project: self.project.as_str().to_string(),
+            project: self.project,
             prior_version_context,
             prior_resolutions: Vec::new(),
             all_concerns: Vec::new(),
@@ -533,14 +542,15 @@ impl Worker {
 
         if self.global_history.is_empty() {
             let sys_template = match self.project {
-                ProjectId::Linux => linux_system_prompt(true),
-                ProjectId::Sashiko => sashiko_system_prompt(true),
-                ProjectId::Gcc => gcc_system_prompt(true),
-                ProjectId::Qemu => qemu_system_prompt(true),
-                ProjectId::Zephyr => zephyr_system_prompt(true),
-                ProjectId::E2fsprogs => e2fsprogs_system_prompt(true),
-                ProjectId::Llvm => llvm_system_prompt(true),
-                ProjectId::BinutilsGdb => binutils_gdb_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Linux) => linux_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Sashiko) => sashiko_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Gcc) => gcc_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Qemu) => qemu_system_prompt(true),
+                ReviewProfile::Gnome => gnome_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Zephyr) => zephyr_system_prompt(true),
+                ReviewProfile::Project(ProjectId::E2fsprogs) => e2fsprogs_system_prompt(true),
+                ReviewProfile::Project(ProjectId::Llvm) => llvm_system_prompt(true),
+                ReviewProfile::Project(ProjectId::BinutilsGdb) => binutils_gdb_system_prompt(true),
             };
             let rendered_sys = sys_template.render_for_log(&state);
             self.global_history.push(AiMessage {
@@ -554,46 +564,65 @@ impl Worker {
         }
 
         let workflow = match self.project {
-            ProjectId::Linux => build_linux_patch_review_workflow_with_effort(
+            ReviewProfile::Project(ProjectId::Linux) => {
+                build_linux_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::Sashiko) => {
+                build_sashiko_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::Gcc) => build_gcc_patch_review_workflow_with_effort(
                 self.max_interactions,
                 self.temperature,
                 self.effort,
             ),
-            ProjectId::Sashiko => build_sashiko_patch_review_workflow_with_effort(
+            ReviewProfile::Project(ProjectId::Qemu) => {
+                build_qemu_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Gnome => build_gnome_patch_review_workflow_with_effort(
                 self.max_interactions,
                 self.temperature,
                 self.effort,
             ),
-            ProjectId::Gcc => build_gcc_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
-            ProjectId::Qemu => build_qemu_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
-            ProjectId::Zephyr => build_zephyr_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
-            ProjectId::E2fsprogs => build_e2fsprogs_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
-            ProjectId::Llvm => build_llvm_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
-            ProjectId::BinutilsGdb => build_binutils_gdb_patch_review_workflow_with_effort(
-                self.max_interactions,
-                self.temperature,
-                self.effort,
-            ),
+            ReviewProfile::Project(ProjectId::Zephyr) => {
+                build_zephyr_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::E2fsprogs) => {
+                build_e2fsprogs_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::Llvm) => {
+                build_llvm_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
+            ReviewProfile::Project(ProjectId::BinutilsGdb) => {
+                build_binutils_gdb_patch_review_workflow_with_effort(
+                    self.max_interactions,
+                    self.temperature,
+                    self.effort,
+                )
+            }
         };
         let env = WorkflowEnv {
             provider: self.provider.clone(),
@@ -634,7 +663,7 @@ impl Worker {
                                 let mut initial =
                                     crate::workflows::planned_stages_from(project, &stage_names);
                                 if initial.is_empty()
-                                    && matches!(project, ProjectId::Sashiko)
+                                    && matches!(project, ReviewProfile::Project(ProjectId::Sashiko))
                                     && !skip_report
                                 {
                                     initial.push("summary".to_string());
@@ -711,7 +740,9 @@ impl Worker {
         );
 
         let concerns_count = state.all_concerns.len();
-        let dismissed_concerns = if !state.deduplicated_dismissed_concerns.is_empty() {
+        let dismissed_concerns = if self.project == ReviewProfile::Gnome
+            || !state.deduplicated_dismissed_concerns.is_empty()
+        {
             state.deduplicated_dismissed_concerns.clone()
         } else {
             state.all_dismissed_concerns.clone()
@@ -732,7 +763,7 @@ impl Worker {
             state.review_inline
         };
 
-        let final_output = json!({
+        let mut final_output = json!({
             "summary": state.summary,
             "findings": state.findings,
             "dismissed_concerns": dismissed_concerns,
@@ -747,6 +778,35 @@ impl Worker {
             "failed_stages": failed_stages,
             "review_map": review_map,
         });
+
+        if self.project == ReviewProfile::Gnome && !state.inconclusive_concerns.is_empty() {
+            #[derive(serde::Serialize)]
+            struct UnverifiedObservation<'a> {
+                patch_index: i64,
+                description: &'a str,
+                evidence_needed: &'a str,
+            }
+            let observations: Vec<_> = state
+                .inconclusive_concerns
+                .iter()
+                .map(|item| {
+                    Ok::<_, anyhow::Error>(UnverifiedObservation {
+                        patch_index: patchset["patch_index"].as_i64().unwrap_or(1),
+                        description: item["description"].as_str().ok_or_else(|| {
+                            anyhow::anyhow!("Unverified concern is missing its description")
+                        })?,
+                        evidence_needed: item["verification_question"].as_str().ok_or_else(
+                            || {
+                                anyhow::anyhow!(
+                                    "Unverified concern is missing its verification question"
+                                )
+                            },
+                        )?,
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            final_output["unverified"] = serde_json::to_value(observations)?;
+        }
 
         Ok(WorkerResult {
             output: Some(final_output),
@@ -1312,7 +1372,7 @@ mod tests {
         let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
         let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
@@ -1427,7 +1487,7 @@ mod tests {
         let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
         let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
@@ -1469,7 +1529,7 @@ mod tests {
         let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
         let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
@@ -1515,7 +1575,7 @@ mod tests {
         let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
         let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
@@ -1622,7 +1682,7 @@ mod tests {
         let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
         let prompts = PromptRegistry::new(prompts_dir);
         let config = WorkerConfig {
-            project: ProjectId::Linux,
+            project: ProjectId::Linux.into(),
             max_input_tokens: 10000,
             max_interactions: 3,
             temperature: 0.0,
@@ -1779,7 +1839,7 @@ mod tests {
                 } else if last_user.contains("# Verification and severity estimation")
                     || last_user.contains("# Consolidate, classify, and verify concerns")
                 {
-                    r#"{"findings": [{"source_ids": ["C1"], "problem": "some issue", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": []}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
+                    r#"{"findings": [{"source_ids": ["C1"], "problem": "some issue", "severity": "High", "severity_explanation": "bad", "preexisting": false, "locations": [{"file":"foo.c", "function_or_symbol":"x", "side":"REVISION", "code_snippet":"int x;"}]}], "inconclusive_concerns": [], "dismissed_concerns": []}"#
                 } else {
                     r#"{"concerns": [], "dismissed_concerns": []}"#
                 };
@@ -1806,7 +1866,35 @@ mod tests {
         let prompts_dir = temp_dir.path().join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
 
-        for project in [ProjectId::Linux, ProjectId::Sashiko] {
+        std::fs::write(temp_dir.path().join("foo.c"), "int x;\n").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["add", "foo.c"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "Add foo.c",
+            ],
+        ] {
+            assert!(
+                crate::git_cmd::in_dir(temp_dir.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        for project in [
+            ProjectId::Linux.into(),
+            ProjectId::Sashiko.into(),
+            ReviewProfile::Gnome,
+        ] {
             let provider = std::sync::Arc::new(MockFindingWithoutReportProvider);
             let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
             let prompts = PromptRegistry::new(prompts_dir.clone());
@@ -1832,7 +1920,7 @@ mod tests {
             let patchset = serde_json::json!({
                 "id": 1,
                 "patch_index": 1,
-                "patches": [{"index": 1, "diff": "diff --git a/foo.c b/foo.c\n+int x;", "commit_id": "sha1"}]
+                "patches": [{"index": 1, "diff": "diff --git a/foo.c b/foo.c\n+int x;", "commit_id": "HEAD"}]
             });
 
             let res = worker
@@ -1913,7 +2001,7 @@ mod tests {
             std::sync::Arc::new(crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf())),
             PromptRegistry::new(prompts_dir.clone()),
             WorkerConfig {
-                project: ProjectId::Linux,
+                project: ProjectId::Linux.into(),
                 max_input_tokens: 10000,
                 max_interactions: 3,
                 temperature: 0.0,
@@ -1946,7 +2034,7 @@ mod tests {
             std::sync::Arc::new(crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf())),
             PromptRegistry::new(prompts_dir),
             WorkerConfig {
-                project: ProjectId::Linux,
+                project: ProjectId::Linux.into(),
                 max_input_tokens: 10000,
                 max_interactions: 3,
                 temperature: 0.0,
@@ -2057,7 +2145,7 @@ mod tests {
                 std::sync::Arc::new(crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf())),
                 PromptRegistry::new(prompts_dir.clone()),
                 WorkerConfig {
-                    project: ProjectId::Linux,
+                    project: ProjectId::Linux.into(),
                     max_input_tokens: 10000,
                     max_interactions: 3,
                     temperature: 0.0,
