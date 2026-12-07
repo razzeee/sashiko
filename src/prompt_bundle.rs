@@ -166,6 +166,7 @@ pub fn severity_guide(project: ProjectId) -> &'static str {
         ProjectId::Sashiko => sashiko_severity_guide(),
         ProjectId::Gcc => gcc_severity_guide(),
         ProjectId::Qemu => qemu_severity_guide(),
+        ProjectId::Gnome => include_str!("../projects/gnome/prompts/severity.md"),
         ProjectId::Zephyr => zephyr_severity_guide(),
         ProjectId::E2fsprogs => e2fsprogs_severity_guide(),
         ProjectId::Llvm => llvm_severity_guide(),

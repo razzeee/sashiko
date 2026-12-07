@@ -788,6 +788,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         settings_result.as_ref().ok().and_then(|s| s.project.kind),
     )?;
 
+    if project == ProjectId::Gnome
+        && !matches!(
+            cli.command,
+            Some(Commands::Review { .. } | Commands::Init { .. })
+        )
+    {
+        return Err("the GNOME profile supports local review only; run sashiko review --project gnome in the target checkout".into());
+    }
+
     if let Some(command) = &cli.command {
         match command {
             Commands::Init {
@@ -969,7 +978,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok()
                     .map(|settings| settings.git.repository_path.as_str());
                 let path = sashiko::repo_sync::resolve_path(path.as_deref(), configured, project);
-                let outcome = sashiko::repo_sync::sync(&path, project.upstream()).await?;
+                let outcome = sashiko::repo_sync::sync(
+                    &path,
+                    project
+                        .upstream()
+                        .ok_or("project has no default upstream")?,
+                )
+                .await?;
                 println!("{project} tree at {}: {outcome}", path.display());
                 return Ok(());
             }
@@ -4320,7 +4335,9 @@ fn write_review_result(
         .is_some_and(|items| !items.is_empty());
 
     if total == 0 && !result_is_incomplete(result) {
-        let msg = if has_preexisting {
+        let msg = if review.get("unverified").is_some() {
+            "\nNo verified patch findings.\n"
+        } else if has_preexisting {
             no_patch_findings_message(true)
         } else if has_design_concerns {
             "\nNo bug findings.\n"
@@ -4342,6 +4359,17 @@ fn write_review_result(
     }
 
     write_related_preexisting(out, review)?;
+    if let Some(items) = review.get("unverified").and_then(Value::as_array) {
+        for item in items {
+            writeln!(
+                out,
+                "\nUnverified (patch {}): {}\nEvidence needed: {}",
+                item["patch_index"],
+                item["description"].as_str().unwrap_or_default(),
+                item["evidence_needed"].as_str().unwrap_or_default()
+            )?;
+        }
+    }
     write_design_assessment(out, review)?;
 
     if let Some(inline) = result.get("inline_review").and_then(|v| v.as_str())

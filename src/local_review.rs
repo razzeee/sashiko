@@ -1650,6 +1650,7 @@ async fn run_worker_in_worktree(
     let mut combined_summary = String::new();
     let mut combined_findings = Vec::new();
     let mut combined_concerns = Vec::new();
+    let mut unverified = Vec::new();
     let mut combined_dismissed_concerns = Vec::new();
     let mut combined_failed_stages = Vec::new();
     let mut combined_related = Vec::new();
@@ -1689,6 +1690,19 @@ async fn run_worker_in_worktree(
         dedup_series_related_preexisting(&mut res, &combined_related, patchset_id == 0);
 
         if let Some(review) = res.get("review") {
+            if options.project == crate::project::ProjectId::Gnome
+                && let Some(items) = review
+                    .pointer("/review_map/verification/inconclusive_concerns")
+                    .and_then(Value::as_array)
+            {
+                for item in items {
+                    unverified.push(json!({
+                        "patch_index": p_idx,
+                        "description": item["description"],
+                        "evidence_needed": item["verification_question"],
+                    }));
+                }
+            }
             if let Some(summary) = review.get("summary").and_then(|v| v.as_str())
                 && !summary.trim().is_empty()
             {
@@ -1802,6 +1816,9 @@ async fn run_worker_in_worktree(
     // The daemon reserves and mails the related bugs from here, so they must
     // survive the merge of the per-patch outputs.
     if let Some(obj) = review_output.as_object_mut() {
+        if !unverified.is_empty() {
+            obj.insert("unverified".into(), json!(unverified));
+        }
         obj.insert("related_preexisting".to_string(), json!(combined_related));
         obj.insert(
             "related_preexisting_dismissed".to_string(),
@@ -1824,7 +1841,7 @@ async fn run_worker_in_worktree(
         "baseline": baseline_arg,
         "patches": patch_results,
         "review": review_output,
-        "inline_review": if options.agent {
+        "inline_review": if options.agent || (combined_inline.is_empty() && review_output.get("unverified").is_some()) {
             String::new()
         } else if combined_inline.is_empty() && review_errors.is_empty() {
             "No issues found.".to_string()
@@ -1995,6 +2012,8 @@ pub fn format_agent_review_output(result: &Value) -> Value {
         "incomplete"
     } else if !findings.is_empty() {
         "issues_found"
+    } else if result.pointer("/review/unverified").is_some() {
+        "unverified"
     } else {
         "clean"
     };
@@ -2027,6 +2046,9 @@ pub fn format_agent_review_output(result: &Value) -> Value {
     });
 
     if let Some(obj) = out.as_object_mut() {
+        if let Some(items) = result.pointer("/review/unverified") {
+            obj.insert("unverified".into(), items.clone());
+        }
         if let Some(related) = result
             .get("review")
             .and_then(|r| r.get("related_preexisting"))
@@ -3063,6 +3085,15 @@ mod tests {
         assert!(formatted_clean.get("inline_review").is_none());
         assert!(formatted_clean.get("dismissed_concerns").is_none());
         assert!(formatted_clean.get("error").is_none());
+
+        let mut unverified = clean.clone();
+        unverified["review"]["unverified"] = json!([{
+            "patch_index": 1, "description": "Focus after closing",
+            "evidence_needed": "Compare the focused actor on both revisions."
+        }]);
+        let formatted = format_agent_review_output(&unverified);
+        assert_eq!(formatted["status"], "unverified");
+        assert_eq!(formatted["unverified"], unverified["review"]["unverified"]);
 
         let issues = json!({
             "baseline": "abc1234",

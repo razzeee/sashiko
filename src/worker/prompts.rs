@@ -63,6 +63,9 @@ use crate::workflows::e2fsprogs_patch_review::{
 use crate::workflows::gcc_patch_review::{
     build_gcc_patch_review_workflow_with_effort, gcc_system_prompt,
 };
+use crate::workflows::gnome_patch_review::{
+    build_gnome_patch_review_workflow_with_effort, gnome_system_prompt,
+};
 use crate::workflows::linux_patch_review::{
     LinuxPatchReviewState, build_linux_patch_review_workflow_with_effort, linux_system_prompt,
 };
@@ -434,6 +437,7 @@ impl Worker {
             ProjectId::Linux
             | ProjectId::Gcc
             | ProjectId::Qemu
+            | ProjectId::Gnome
             | ProjectId::Zephyr
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
@@ -537,6 +541,7 @@ impl Worker {
                 ProjectId::Sashiko => sashiko_system_prompt(true),
                 ProjectId::Gcc => gcc_system_prompt(true),
                 ProjectId::Qemu => qemu_system_prompt(true),
+                ProjectId::Gnome => gnome_system_prompt(true),
                 ProjectId::Zephyr => zephyr_system_prompt(true),
                 ProjectId::E2fsprogs => e2fsprogs_system_prompt(true),
                 ProjectId::Llvm => llvm_system_prompt(true),
@@ -570,6 +575,11 @@ impl Worker {
                 self.effort,
             ),
             ProjectId::Qemu => build_qemu_patch_review_workflow_with_effort(
+                self.max_interactions,
+                self.temperature,
+                self.effort,
+            ),
+            ProjectId::Gnome => build_gnome_patch_review_workflow_with_effort(
                 self.max_interactions,
                 self.temperature,
                 self.effort,
@@ -1806,7 +1816,7 @@ mod tests {
         let prompts_dir = temp_dir.path().join("prompts");
         std::fs::create_dir_all(&prompts_dir).unwrap();
 
-        for project in [ProjectId::Linux, ProjectId::Sashiko] {
+        for project in [ProjectId::Linux, ProjectId::Sashiko, ProjectId::Gnome] {
             let provider = std::sync::Arc::new(MockFindingWithoutReportProvider);
             let tools = crate::toolbox::ToolBox::new(temp_dir.path().to_path_buf());
             let prompts = PromptRegistry::new(prompts_dir.clone());

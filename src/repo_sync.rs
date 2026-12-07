@@ -132,7 +132,10 @@ pub async fn check_daemon_tree(path: &Path, project: ProjectId) -> Result<(), St
             path.display().to_string()
         ));
     }
-    let expected = project.upstream().url;
+    let expected = project
+        .upstream()
+        .ok_or_else(|| format!("{project} has no daemon upstream"))?
+        .url;
     match origin_url(path).await {
         Some(url) if url != expected => warn!(
             "The {project} tree at {} fetches origin from {}, not from {}",

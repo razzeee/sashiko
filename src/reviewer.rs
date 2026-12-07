@@ -3893,6 +3893,9 @@ impl Reviewer {
                                             crate::project::ProjectId::Qemu => {
                                                 "sashiko:qemu_patch_review"
                                             }
+                                            crate::project::ProjectId::Gnome => {
+                                                "sashiko:gnome_patch_review"
+                                            }
                                             crate::project::ProjectId::Zephyr => {
                                                 "sashiko:zephyr_patch_review"
                                             }
