@@ -1107,6 +1107,38 @@ pub(super) enum VerificationPass {
     Final,
 }
 
+fn verify_revision_citations(
+    item: &Value,
+    state: &LinuxPatchReviewState,
+    collection: &str,
+    idx: usize,
+) -> Result<(), String> {
+    let worktree = state
+        .worktree_path
+        .as_deref()
+        .ok_or("Missing checkout for source verification")?;
+    let parent = format!("{}^1", state.target_commit_sha);
+    let all_cited = item["locations"].as_array().is_some_and(|locations| {
+        locations.iter().all(|loc| {
+            let revision = if loc["side"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
+            {
+                &parent
+            } else {
+                &state.target_commit_sha
+            };
+            crate::worker::location_resolver::citation_matches_revision(worktree, revision, loc)
+        })
+    });
+    if !all_cited || !has_valid_proof_location(item) {
+        return Err(format!(
+            "{collection}[{idx}] needs a file, symbol, side and verbatim source excerpt. Check each excerpt against the file on the cited side. If source inspection cannot settle the concern, record it as inconclusive with the evidence needed."
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn verify_candidates(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
@@ -1115,31 +1147,7 @@ pub(super) fn verify_candidates(
     for (idx, finding) in output.findings.iter().enumerate() {
         validate_finding_object(finding, idx)?;
         if pass == VerificationPass::Final {
-            let worktree = state
-                .worktree_path
-                .as_deref()
-                .ok_or("Missing checkout for source verification")?;
-            let parent = format!("{}^1", state.target_commit_sha);
-            let all_cited = finding["locations"].as_array().is_some_and(|locations| {
-                locations.iter().all(|loc| {
-                    let revision = if loc["side"]
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
-                    {
-                        &parent
-                    } else {
-                        &state.target_commit_sha
-                    };
-                    crate::worker::location_resolver::citation_matches_revision(
-                        worktree, revision, loc,
-                    )
-                })
-            });
-            if !all_cited || !has_valid_proof_location(finding) {
-                return Err(format!(
-                    "findings[{idx}] needs a file, symbol, side and verbatim source excerpt. Check each excerpt against the file on the cited side. If source inspection cannot establish the defect, record an inconclusive concern and the evidence needed."
-                ));
-            }
+            verify_revision_citations(finding, state, "findings", idx)?;
         }
     }
 
@@ -1187,6 +1195,9 @@ pub(super) fn verify_candidates(
             return Err(format!(
                 "dismissed_concerns[{idx}] must include at least one entry in 'locations' with non-empty 'file', 'function_or_symbol', valid 'side' ('PARENT' or 'REVISION'), and disproving 'code_snippet'. Unproven or assumption-based dismissals must be classified into 'inconclusive_concerns' with signal_reason 'speculative_dismissal'."
             ));
+        }
+        if pass == VerificationPass::Final {
+            verify_revision_citations(dismissed, state, "dismissed_concerns", idx)?;
         }
         let matches_raised_concern = state.all_concerns.iter().any(|c| {
             c.get("description")
@@ -1332,12 +1343,12 @@ fn validate_verification_source_ids(
                 "dismissed_ids[{idx}] contains unknown ID '{sid}'. Valid input IDs are: {valid_label}."
             ));
         }
+        if pass == VerificationPass::Final {
+            return Err(format!(
+                "dismissed_ids[{idx}] cannot stand for a source-backed dismissal. To dismiss {sid}, include it in dismissed_concerns with source_ids [\"{sid}\"], reasoning and a disproving source excerpt. Use inconclusive_concerns if the evidence does not settle it."
+            ));
+        }
         if concern_ids.contains(&sid) {
-            if pass == VerificationPass::Final {
-                return Err(format!(
-                    "dismissed_ids[{idx}] cannot stand for a raised concern. To dismiss {sid}, include it in dismissed_concerns with source_ids [\"{sid}\"], reasoning and a disproving source excerpt. Use inconclusive_concerns if the evidence does not settle it."
-                ));
-            }
             return Err(format!(
                 "dismissed_ids[{idx}] references raised concern ID '{sid}'. Raised concerns (C*) must never be dismissed in verification; classify any contested or questionable concern into 'inconclusive_concerns'."
             ));

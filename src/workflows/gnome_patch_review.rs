@@ -552,9 +552,7 @@ pub(crate) fn build_gnome_patch_review_workflow_with_effort(
 mod tests {
     use super::*;
 
-    #[test]
-    fn verification_requires_source_evidence_for_a_finding() {
-        let stage = verification_stage_with_effort(1, 0.0, None);
+    fn citation_checkout() -> tempfile::TempDir {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             assert!(
@@ -568,7 +566,12 @@ mod tests {
         };
         git(&["init", "-q"]);
         std::fs::write(repo.path().join("meson.build"), "dependency('gio-2.0')\n").unwrap();
-        git(&["add", "meson.build"]);
+        std::fs::write(
+            repo.path().join("view.c"),
+            "g_clear_signal_handler (&id, model);\n",
+        )
+        .unwrap();
+        git(&["add", "meson.build", "view.c"]);
         git(&[
             "-c",
             "user.name=Test",
@@ -588,6 +591,13 @@ mod tests {
             "-qm",
             "Remove dependency",
         ]);
+        repo
+    }
+
+    #[test]
+    fn verification_requires_source_evidence_for_a_finding() {
+        let stage = verification_stage_with_effort(1, 0.0, None);
+        let repo = citation_checkout();
         let state = LinuxPatchReviewState {
             all_concerns: vec![json!({"id":"C1"})],
             target_commit_sha: "HEAD".into(),
@@ -667,7 +677,10 @@ mod tests {
     #[test]
     fn verification_can_disprove_a_raised_concern() {
         let stage = verification_stage_with_effort(1, 0.0, None);
+        let repo = citation_checkout();
         let mut state = LinuxPatchReviewState {
+            worktree_path: Some(repo.path().to_path_buf()),
+            target_commit_sha: "HEAD".into(),
             all_concerns: vec![json!({"id": "C1", "description": "Callback after teardown"})],
             ..Default::default()
         };
@@ -686,6 +699,15 @@ mod tests {
                                "side":"REVISION","code_snippet":"g_clear_signal_handler (&id, model);"}]
             }]
         });
+        let mut unsupported = response.clone();
+        unsupported["dismissed_concerns"][0]["locations"][0]["code_snippet"] =
+            json!("missing_excerpt();");
+        assert!(
+            stage
+                .output_format
+                .validate(&unsupported.to_string(), &state)
+                .is_err()
+        );
         let output = stage
             .output_format
             .validate(&response.to_string(), &state)
