@@ -1333,6 +1333,11 @@ fn validate_verification_source_ids(
             ));
         }
         if concern_ids.contains(&sid) {
+            if pass == VerificationPass::Final {
+                return Err(format!(
+                    "dismissed_ids[{idx}] cannot stand for a raised concern. To dismiss {sid}, include it in dismissed_concerns with source_ids [\"{sid}\"], reasoning and a disproving source excerpt. Use inconclusive_concerns if the evidence does not settle it."
+                ));
+            }
             return Err(format!(
                 "dismissed_ids[{idx}] references raised concern ID '{sid}'. Raised concerns (C*) must never be dismissed in verification; classify any contested or questionable concern into 'inconclusive_concerns'."
             ));

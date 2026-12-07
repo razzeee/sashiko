@@ -671,6 +671,12 @@ mod tests {
             all_concerns: vec![json!({"id": "C1", "description": "Callback after teardown"})],
             ..Default::default()
         };
+        let shorthand = json!({"findings":[], "inconclusive_concerns":[], "dismissed_concerns":[], "dismissed_ids":["C1"]});
+        let error = stage
+            .output_format
+            .validate(&shorthand.to_string(), &state)
+            .unwrap_err();
+        assert!(error.to_string().contains("To dismiss C1"));
         let response = json!({
             "findings": [], "inconclusive_concerns": [],
             "dismissed_concerns": [{
