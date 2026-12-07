@@ -607,10 +607,11 @@ pub(crate) fn validate_qemu_report_format(
                 || l.starts_with("- [HIGH]")
                 || l.starts_with("- [MEDIUM]")
                 || l.starts_with("- [LOW]")
+                || l.starts_with("- [UNKNOWN]")
         });
         if !has_severity_bullet {
             return Err(
-                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', or '- [LOW]'. Include every finding."
+                "Findings were provided in state, but the report does not list them as bullets starting with '- [CRITICAL]', '- [HIGH]', '- [MEDIUM]', '- [LOW]', or '- [UNKNOWN]'. Include every finding."
                     .to_string(),
             );
         }
@@ -631,10 +632,12 @@ pub fn format_qemu_inline_findings(text: &str) -> String {
             || l.starts_with("- [HIGH]")
             || l.starts_with("- [MEDIUM]")
             || l.starts_with("- [LOW]")
+            || l.starts_with("- [UNKNOWN]")
             || l.starts_with("- [critical]")
             || l.starts_with("- [high]")
             || l.starts_with("- [medium]")
-            || l.starts_with("- [low]");
+            || l.starts_with("- [low]")
+            || l.starts_with("- [unknown]");
 
         if is_bullet_severity
             && !out_lines.is_empty()
@@ -818,42 +821,8 @@ pub fn resolve_analysis_stages_with_options(
     max_turns: usize,
     temperature: f32,
 ) -> Vec<Box<dyn ExecutableStage<QemuPatchReviewState>>> {
-    let selected_stages: Vec<String> = if let Some(ref manual) = state.manual_stages {
-        manual.clone()
-    } else if !state.planned_stages.is_empty() {
-        state.planned_stages.clone()
-    } else {
-        ANALYSIS_STAGES.iter().map(|d| d.name.to_string()).collect()
-    };
-
-    let mut use_combined = state.cheap_mode;
-    let mut selected_defs = Vec::new();
-    for name in selected_stages {
-        if normalize_stage_name(&name) == COMBINED_ANALYSIS_STAGE_NAME {
-            use_combined = true;
-            for def in ANALYSIS_STAGES {
-                if !selected_defs
-                    .iter()
-                    .any(|d: &&AnalysisStage| d.name == def.name)
-                {
-                    selected_defs.push(def);
-                }
-            }
-            continue;
-        }
-        match analysis_stage_by_name(&name) {
-            Some(def) => {
-                if !selected_defs
-                    .iter()
-                    .any(|d: &&AnalysisStage| d.name == def.name)
-                {
-                    selected_defs.push(def);
-                }
-            }
-            None => tracing::warn!("Ignoring unknown QEMU review stage {:?}", name),
-        }
-    }
-
+    let (use_combined, selected_defs) =
+        crate::workflows::linux_patch_review::select_analysis_stages(state, ANALYSIS_STAGES);
     let mut stages = Vec::new();
     if use_combined {
         if !selected_defs.is_empty() {

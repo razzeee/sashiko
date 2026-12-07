@@ -41,7 +41,6 @@ pub enum ProjectId {
     Sashiko,
     Gcc,
     Qemu,
-    Gnome,
     Zephyr,
     E2fsprogs,
     Llvm,
@@ -58,7 +57,6 @@ impl ProjectId {
             ProjectId::Sashiko => "sashiko",
             ProjectId::Gcc => "gcc",
             ProjectId::Qemu => "qemu",
-            ProjectId::Gnome => "gnome",
             ProjectId::Zephyr => "zephyr",
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "llvm",
@@ -73,7 +71,6 @@ impl ProjectId {
             ProjectId::Sashiko => "Sashiko",
             ProjectId::Gcc => "GCC",
             ProjectId::Qemu => "QEMU",
-            ProjectId::Gnome => "GNOME",
             ProjectId::Zephyr => "Zephyr",
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "LLVM",
@@ -89,7 +86,7 @@ impl ProjectId {
             | ProjectId::Qemu
             | ProjectId::E2fsprogs
             | ProjectId::BinutilsGdb => "master",
-            ProjectId::Gnome | ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm => "main",
+            ProjectId::Sashiko | ProjectId::Zephyr | ProjectId::Llvm => "main",
         }
     }
 
@@ -109,7 +106,6 @@ impl ProjectId {
                     || url.contains("qemu.org")
                     || url.contains("qemu/qemu")
             }
-            ProjectId::Gnome => false,
             ProjectId::Zephyr => url.contains("zephyrproject-rtos/zephyr"),
             ProjectId::E2fsprogs => {
                 url.contains("fs/ext2/e2fsprogs")
@@ -140,7 +136,6 @@ impl ProjectId {
             ProjectId::Sashiko => "sashiko",
             ProjectId::Gcc => "gcc",
             ProjectId::Qemu => "qemu",
-            ProjectId::Gnome => "gnome",
             ProjectId::Zephyr => "zephyr",
             ProjectId::E2fsprogs => "e2fsprogs",
             ProjectId::Llvm => "llvm",
@@ -158,7 +153,6 @@ impl ProjectId {
             ProjectId::Sashiko
             | ProjectId::Gcc
             | ProjectId::Qemu
-            | ProjectId::Gnome
             | ProjectId::Zephyr
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
@@ -180,7 +174,6 @@ impl ProjectId {
             ProjectId::Sashiko
             | ProjectId::Gcc
             | ProjectId::Qemu
-            | ProjectId::Gnome
             | ProjectId::Zephyr
             | ProjectId::E2fsprogs
             | ProjectId::Llvm
@@ -196,7 +189,6 @@ impl ProjectId {
             ProjectId::Sashiko => "projects/sashiko/mailing_lists.toml",
             ProjectId::Gcc => "projects/gcc/mailing_lists.toml",
             ProjectId::Qemu => "projects/qemu/mailing_lists.toml",
-            ProjectId::Gnome => "projects/gnome/mailing_lists.toml",
             ProjectId::Zephyr => "projects/zephyr/mailing_lists.toml",
             ProjectId::E2fsprogs => "projects/e2fsprogs/mailing_lists.toml",
             ProjectId::Llvm => "projects/llvm/mailing_lists.toml",
@@ -212,7 +204,6 @@ impl ProjectId {
             ProjectId::Sashiko => "projects/sashiko/bugs_access.toml",
             ProjectId::Gcc => "projects/gcc/bugs_access.toml",
             ProjectId::Qemu => "projects/qemu/bugs_access.toml",
-            ProjectId::Gnome => "projects/gnome/bugs_access.toml",
             ProjectId::Zephyr => "projects/zephyr/bugs_access.toml",
             ProjectId::E2fsprogs => "projects/e2fsprogs/bugs_access.toml",
             ProjectId::Llvm => "projects/llvm/bugs_access.toml",
@@ -222,9 +213,8 @@ impl ProjectId {
 
     /// Where this project's code comes from: the tree `sashiko repo sync`
     /// clones and the daemon reviews patches against.
-    pub fn upstream(self) -> Option<Upstream> {
-        Some(match self {
-            ProjectId::Gnome => return None,
+    pub fn upstream(self) -> Upstream {
+        match self {
             ProjectId::Linux => Upstream {
                 url: "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git",
                 // Several GB, served from a CDN: a clone that starts from it
@@ -261,7 +251,52 @@ impl ProjectId {
                 url: "https://sourceware.org/git/binutils-gdb.git",
                 seed: Seed::Mirror("https://github.com/gnutools/binutils-gdb.git"),
             },
-        })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewProfile {
+    Project(ProjectId),
+    Gnome,
+}
+
+impl From<ProjectId> for ReviewProfile {
+    fn from(project: ProjectId) -> Self {
+        Self::Project(project)
+    }
+}
+
+impl FromStr for ReviewProfile {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name.trim().eq_ignore_ascii_case("gnome") {
+            return Ok(Self::Gnome);
+        }
+        name.parse::<ProjectId>()
+            .map(Self::Project)
+            .map_err(|e| format!("{e}, gnome"))
+    }
+}
+
+impl fmt::Display for ReviewProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ReviewProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project(project) => project.as_str(),
+            Self::Gnome => "gnome",
+        }
+    }
+    pub fn prompt_dir(self) -> &'static str {
+        match self {
+            Self::Project(project) => project.prompt_dir(),
+            Self::Gnome => "gnome",
+        }
     }
 }
 
@@ -306,7 +341,6 @@ impl FromStr for ProjectId {
             "sashiko" => Ok(ProjectId::Sashiko),
             "gcc" => Ok(ProjectId::Gcc),
             "qemu" => Ok(ProjectId::Qemu),
-            "gnome" => Ok(ProjectId::Gnome),
             "zephyr" => Ok(ProjectId::Zephyr),
             "e2fsprogs" => Ok(ProjectId::E2fsprogs),
             "llvm" => Ok(ProjectId::Llvm),
@@ -349,7 +383,6 @@ impl ProjectId {
         ProjectId::Sashiko,
         ProjectId::Gcc,
         ProjectId::Qemu,
-        ProjectId::Gnome,
         ProjectId::Zephyr,
         ProjectId::E2fsprogs,
         ProjectId::Llvm,
@@ -389,14 +422,13 @@ mod tests {
                 | ProjectId::Sashiko
                 | ProjectId::Gcc
                 | ProjectId::Qemu
-                | ProjectId::Gnome
                 | ProjectId::Zephyr
                 | ProjectId::E2fsprogs
                 | ProjectId::Llvm
                 | ProjectId::BinutilsGdb => {}
             }
         }
-        assert_eq!(ProjectId::ALL.len(), 9);
+        assert_eq!(ProjectId::ALL.len(), 8);
     }
 
     #[test]
@@ -426,10 +458,7 @@ mod tests {
         // would be refused there rather than here.
         let allowed = |url: &str| url.starts_with("https://") || url.starts_with("git://");
         for project in ProjectId::ALL {
-            let Some(upstream) = project.upstream() else {
-                assert_eq!(*project, ProjectId::Gnome);
-                continue;
-            };
+            let upstream = project.upstream();
             assert!(allowed(upstream.url), "{project}: {}", upstream.url);
             match upstream.seed {
                 Seed::None => {}

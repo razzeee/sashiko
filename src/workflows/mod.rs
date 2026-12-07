@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::project::ProjectId;
+use crate::project::{ProjectId, ReviewProfile};
 
 pub mod binutils_gdb_patch_review;
 pub mod code_notes;
@@ -37,54 +37,62 @@ pub mod verification_shards;
 pub mod zephyr_patch_review;
 
 /// Returns the short UI label for a review stage belonging to `project`.
-pub fn stage_short_label(project: ProjectId, stage: &str) -> Option<&'static str> {
+pub fn stage_short_label(profile: impl Into<ReviewProfile>, stage: &str) -> Option<&'static str> {
+    let project = profile.into();
     match project {
-        ProjectId::Linux => linux_patch_review::stage_short_label(stage),
-        ProjectId::Sashiko => sashiko_patch_review::stage_short_label(stage),
-        ProjectId::Gcc => gcc_patch_review::stage_short_label(stage),
-        ProjectId::Qemu => qemu_patch_review::stage_short_label(stage),
-        ProjectId::Gnome => gnome_patch_review::stage_short_label(stage),
-        ProjectId::Zephyr => zephyr_patch_review::stage_short_label(stage),
-        ProjectId::E2fsprogs => e2fsprogs_patch_review::stage_short_label(stage),
-        ProjectId::Llvm => llvm_patch_review::stage_short_label(stage),
-        ProjectId::BinutilsGdb => binutils_gdb_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Linux) => linux_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Sashiko) => {
+            sashiko_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Gcc) => gcc_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Qemu) => qemu_patch_review::stage_short_label(stage),
+        ReviewProfile::Gnome => gnome_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::Zephyr) => zephyr_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
+            e2fsprogs_patch_review::stage_short_label(stage)
+        }
+        ReviewProfile::Project(ProjectId::Llvm) => llvm_patch_review::stage_short_label(stage),
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
+            binutils_gdb_patch_review::stage_short_label(stage)
+        }
     }
 }
 
 /// Returns the default total stage count (all analysis + consolidation stages)
 /// when dynamic planning has not yet narrowed the fan-out.
-pub fn default_stage_count(project: ProjectId) -> usize {
+pub fn default_stage_count(profile: impl Into<ReviewProfile>) -> usize {
+    let project = profile.into();
     match project {
-        ProjectId::Linux => {
+        ReviewProfile::Project(ProjectId::Linux) => {
             linux_patch_review::ANALYSIS_STAGES.len()
                 + linux_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Sashiko => {
+        ReviewProfile::Project(ProjectId::Sashiko) => {
             sashiko_patch_review::ANALYSIS_STAGES.len()
                 + sashiko_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Gcc => {
+        ReviewProfile::Project(ProjectId::Gcc) => {
             gcc_patch_review::ANALYSIS_STAGES.len() + gcc_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Qemu => {
+        ReviewProfile::Project(ProjectId::Qemu) => {
             qemu_patch_review::ANALYSIS_STAGES.len() + qemu_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Gnome => {
+        ReviewProfile::Gnome => {
             gnome_patch_review::ANALYSIS_STAGES.len()
                 + gnome_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Zephyr => {
+        ReviewProfile::Project(ProjectId::Zephyr) => {
             zephyr_patch_review::ANALYSIS_STAGES.len()
                 + zephyr_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::E2fsprogs => {
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
             e2fsprogs_patch_review::ANALYSIS_STAGES.len()
                 + e2fsprogs_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::Llvm => {
+        ReviewProfile::Project(ProjectId::Llvm) => {
             llvm_patch_review::ANALYSIS_STAGES.len() + llvm_patch_review::CONSOLIDATION_STAGES.len()
         }
-        ProjectId::BinutilsGdb => {
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
             binutils_gdb_patch_review::ANALYSIS_STAGES.len()
                 + binutils_gdb_patch_review::CONSOLIDATION_STAGES.len()
         }
@@ -98,18 +106,23 @@ pub fn default_stage_count(project: ProjectId) -> usize {
 /// way, because whether either runs depends on `--stages`, so the display counts
 /// them as it sees them start instead. Either way a stage that finishes has to
 /// say so, or the bar stops short of the work it did.
-pub fn is_counted_stage(project: ProjectId, name: &str) -> bool {
+pub fn is_counted_stage(profile: impl Into<ReviewProfile>, name: &str) -> bool {
+    let project = profile.into();
     stage_short_label(project, name).is_some() || matches!(name, "pre-screen" | "planning")
 }
 
 /// Resolves the ordered list of stages a review will run (analysis fan-out
 /// followed by consolidation stages).
-pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> Vec<String> {
+pub fn planned_stages_from(
+    profile: impl Into<ReviewProfile>,
+    stage_names: &[&'static str],
+) -> Vec<String> {
+    let project = profile.into();
     let is_combined = |n: &str| {
         guard::normalize_stage_name(n) == linux_patch_review::COMBINED_ANALYSIS_STAGE_NAME
     };
     match project {
-        ProjectId::Linux => {
+        ReviewProfile::Project(ProjectId::Linux) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -128,7 +141,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Sashiko => {
+        ReviewProfile::Project(ProjectId::Sashiko) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -147,7 +160,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Gcc => {
+        ReviewProfile::Project(ProjectId::Gcc) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -166,7 +179,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Qemu => {
+        ReviewProfile::Project(ProjectId::Qemu) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -183,7 +196,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Gnome => {
+        ReviewProfile::Gnome => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -200,7 +213,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Zephyr => {
+        ReviewProfile::Project(ProjectId::Zephyr) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -217,7 +230,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::E2fsprogs => {
+        ReviewProfile::Project(ProjectId::E2fsprogs) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -236,7 +249,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::Llvm => {
+        ReviewProfile::Project(ProjectId::Llvm) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {
@@ -255,7 +268,7 @@ pub fn planned_stages_from(project: ProjectId, stage_names: &[&'static str]) -> 
             }
             planned
         }
-        ProjectId::BinutilsGdb => {
+        ReviewProfile::Project(ProjectId::BinutilsGdb) => {
             let mut planned: Vec<String> = stage_names
                 .iter()
                 .filter(|n| {

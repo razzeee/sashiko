@@ -41,7 +41,7 @@ use tracing::{debug, error, info};
 /// merges those onto the settings it read, so there is one answer to read.
 #[derive(Clone, Debug)]
 pub struct WorkerOptions {
-    pub project: crate::project::ProjectId,
+    pub project: crate::project::ReviewProfile,
     pub baseline: Option<String>,
     pub prompts: PathBuf,
     pub review_patch_index: Option<i64>,
@@ -58,7 +58,7 @@ pub struct WorkerOptions {
 impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
-            project: crate::project::ProjectId::Linux,
+            project: crate::project::ProjectId::Linux.into(),
             baseline: None,
             prompts: PathBuf::from("projects/linux/prompts"),
             review_patch_index: None,
@@ -78,7 +78,7 @@ impl Default for WorkerOptions {
 /// What a local review is asked to do. The settings it works from arrive
 /// separately, already read by the process that starts it.
 pub struct ReviewOptions {
-    pub project: crate::project::ProjectId,
+    pub project: crate::project::ReviewProfile,
     pub baseline: Option<String>,
     pub prompts: PathBuf,
     pub custom_prompt: Option<String>,
@@ -90,7 +90,7 @@ pub struct ReviewOptions {
 impl Default for ReviewOptions {
     fn default() -> Self {
         Self {
-            project: crate::project::ProjectId::Linux,
+            project: crate::project::ProjectId::Linux.into(),
             baseline: None,
             prompts: PathBuf::from("projects/linux/prompts"),
             custom_prompt: None,
@@ -915,7 +915,7 @@ async fn run_local_design_assessment(
         .unwrap_or_else(|| cutoff_ts.to_string());
 
     let touched_files = collect_touched_files_from_patches(patches);
-    let sections = if options.project.uses_maintainers()
+    let sections = if matches!(options.project, crate::project::ReviewProfile::Project(project) if project.uses_maintainers())
         && let Some(maint) = crate::maintainers::get_global_maintainers()
     {
         maint.match_files(&touched_files)
@@ -1690,18 +1690,8 @@ async fn run_worker_in_worktree(
         dedup_series_related_preexisting(&mut res, &combined_related, patchset_id == 0);
 
         if let Some(review) = res.get("review") {
-            if options.project == crate::project::ProjectId::Gnome
-                && let Some(items) = review
-                    .pointer("/review_map/verification/inconclusive_concerns")
-                    .and_then(Value::as_array)
-            {
-                for item in items {
-                    unverified.push(json!({
-                        "patch_index": p_idx,
-                        "description": item["description"],
-                        "evidence_needed": item["verification_question"],
-                    }));
-                }
+            if let Some(items) = review["unverified"].as_array() {
+                unverified.extend(items.iter().cloned());
             }
             if let Some(summary) = review.get("summary").and_then(|v| v.as_str())
                 && !summary.trim().is_empty()
@@ -2012,7 +2002,10 @@ pub fn format_agent_review_output(result: &Value) -> Value {
         "incomplete"
     } else if !findings.is_empty() {
         "issues_found"
-    } else if result.pointer("/review/unverified").is_some() {
+    } else if result["review"]["unverified"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
         "unverified"
     } else {
         "clean"

@@ -32,7 +32,8 @@ signal handlers and action names against their definitions. For compositor
 changes, follow coordinate conversions across actors, outputs and scale
 factors. Source inspection is not an observation
 of a running application. If a conclusion depends on runtime state, name the
-missing observation and the baseline comparison. Do not claim to have built
+missing observation and the baseline comparison. Prefer an existing project
+test that GNOME CI can run on both revisions. Do not claim to have built
 the code, seen a screenshot or run a test.
 
 Apply the current repository's contribution rules. Do not require kernel

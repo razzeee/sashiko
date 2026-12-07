@@ -74,7 +74,8 @@ pub fn prompt_bundle_revision() -> &'static str {
 /// file is absent, which is deliberate for an optional guide but would turn a
 /// project with no prompts at all into a review that runs with an empty system
 /// prompt and reports nothing.
-pub fn project_prompts_path(project: ProjectId) -> Result<PathBuf> {
+pub fn project_prompts_path(profile: impl Into<crate::project::ReviewProfile>) -> Result<PathBuf> {
+    let project = profile.into();
     let root = install_prompt_bundle(false)?;
     let path = root.join(project.prompt_dir());
     if !path.is_dir() {
@@ -166,7 +167,6 @@ pub fn severity_guide(project: ProjectId) -> &'static str {
         ProjectId::Sashiko => sashiko_severity_guide(),
         ProjectId::Gcc => gcc_severity_guide(),
         ProjectId::Qemu => qemu_severity_guide(),
-        ProjectId::Gnome => include_str!("../projects/gnome/prompts/severity.md"),
         ProjectId::Zephyr => zephyr_severity_guide(),
         ProjectId::E2fsprogs => e2fsprogs_severity_guide(),
         ProjectId::Llvm => llvm_severity_guide(),

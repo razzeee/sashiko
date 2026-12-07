@@ -1099,6 +1099,20 @@ pub fn validate_verification_stage_output(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
 ) -> Result<(), String> {
+    verify_candidates(output, state, VerificationPass::Initial)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerificationPass {
+    Initial,
+    Final,
+}
+
+pub(super) fn verify_candidates(
+    output: &VerificationOutput,
+    state: &LinuxPatchReviewState,
+    pass: VerificationPass,
+) -> Result<(), String> {
     for (idx, finding) in output.findings.iter().enumerate() {
         validate_finding_object(finding, idx)?;
     }
@@ -1108,7 +1122,10 @@ pub fn validate_verification_stage_output(
     }
 
     let total_dismissed_out = output.dismissed_concerns.len() + output.dismissed_ids.len();
-    if state.all_dismissed_concerns.is_empty() && total_dismissed_out > 0 {
+    if pass == VerificationPass::Initial
+        && state.all_dismissed_concerns.is_empty()
+        && total_dismissed_out > 0
+    {
         return Err(format!(
             "dismissed_concerns/dismissed_ids contains {total_dismissed_out} entries, but input dismissed_concerns is empty. Raised concerns from all_concerns must never be placed into dismissed_concerns in verification; route any disputed, speculative, or questionable concern to inconclusive_concerns.",
         ));
@@ -1150,14 +1167,15 @@ pub fn validate_verification_stage_output(
                 .and_then(Value::as_str)
                 .is_some_and(|cd| cd.trim().eq_ignore_ascii_case(desc))
         });
-        if matches_raised_concern {
+        if pass == VerificationPass::Initial && matches_raised_concern {
             return Err(format!(
                 "dismissed_concerns[{idx}] matches a raised concern in all_concerns. Raised or contested concerns must be classified into 'findings' or 'inconclusive_concerns', never 'dismissed_concerns'."
             ));
         }
     }
 
-    if !state.all_concerns.is_empty()
+    if pass == VerificationPass::Initial
+        && !state.all_concerns.is_empty()
         && output.findings.is_empty()
         && output.inconclusive_concerns.is_empty()
     {
@@ -1167,7 +1185,8 @@ pub fn validate_verification_stage_output(
         );
     }
 
-    if !state.all_dismissed_concerns.is_empty()
+    if pass == VerificationPass::Initial
+        && !state.all_dismissed_concerns.is_empty()
         && total_dismissed_out == 0
         && output.inconclusive_concerns.is_empty()
     {
@@ -1177,7 +1196,7 @@ pub fn validate_verification_stage_output(
         );
     }
 
-    validate_verification_source_ids(output, state)?;
+    validate_verification_source_ids(output, state, pass)?;
 
     Ok(())
 }
@@ -1210,6 +1229,7 @@ fn extract_non_empty_source_ids<'a>(
 fn validate_verification_source_ids(
     output: &VerificationOutput,
     state: &LinuxPatchReviewState,
+    pass: VerificationPass,
 ) -> Result<(), String> {
     let concern_ids: Vec<&str> = state
         .all_concerns
@@ -1237,7 +1257,12 @@ fn validate_verification_source_ids(
     let mut accounted = std::collections::BTreeSet::new();
 
     for (collection_name, items, allow_concerns, allow_dismissed) in [
-        ("findings", &output.findings, true, false),
+        (
+            "findings",
+            &output.findings,
+            true,
+            pass == VerificationPass::Final,
+        ),
         (
             "inconclusive_concerns",
             &output.inconclusive_concerns,
@@ -1247,7 +1272,7 @@ fn validate_verification_source_ids(
         (
             "dismissed_concerns",
             &output.dismissed_concerns,
-            false,
+            pass == VerificationPass::Final,
             true,
         ),
     ] {
@@ -2077,12 +2102,21 @@ pub fn enrich_verification_output_for_stage(
     out: &mut VerificationOutput,
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
+    enrich_verification_evidence(state, stage_name, out, stage_lookup);
+    assign_inconclusive_concerns_stages(&mut out.inconclusive_concerns);
+}
+
+fn enrich_verification_evidence(
+    state: &LinuxPatchReviewState,
+    stage_name: &str,
+    out: &mut VerificationOutput,
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+) {
     for finding in &mut out.findings {
-        // Category 1a findings originate strictly from C* / PC* concerns.
         enrich_item_provenance(
             finding,
             &state.all_concerns,
-            &[],
+            &state.all_dismissed_concerns,
             &state.selected_guides,
             stage_lookup,
         );
@@ -2095,7 +2129,7 @@ pub fn enrich_verification_output_for_stage(
         enrich_item_provenance(
             dismissed,
             &state.all_dismissed_concerns,
-            &[],
+            &state.all_concerns,
             &state.selected_guides,
             stage_lookup,
         );
@@ -2103,7 +2137,7 @@ pub fn enrich_verification_output_for_stage(
             map.remove("prior_discussion_context");
         }
     }
-    if state.project != "gcc" {
+    if !matches!(state.project.as_str(), "gcc" | "gnome") {
         crate::worker::fixes_check::sanitize_fixes_findings_with_dismissals(
             &state.fixes_analysis,
             state.worktree_path.as_deref(),
@@ -2146,7 +2180,7 @@ pub fn enrich_verification_output_for_stage(
             map.insert("verification_stage".to_string(), json!(stage_name));
         }
     }
-    assign_inconclusive_concerns_stages(&mut out.inconclusive_concerns);
+
     let vd_base = state.verification_dismissed.len();
     for (idx, dismissed) in out.dismissed_concerns.iter_mut().enumerate() {
         if let Some(map) = dismissed.as_object_mut() {
@@ -2651,7 +2685,7 @@ pub fn kernel_threat_model_severity_section(state: &LinuxPatchReviewState) -> St
     }
 }
 
-fn series_context_placeholder(wants: bool) -> &'static str {
+pub(super) fn series_context_placeholder(wants: bool) -> &'static str {
     if wants {
         SERIES_CONTEXT_PLACEHOLDER
     } else {
@@ -2659,7 +2693,7 @@ fn series_context_placeholder(wants: bool) -> &'static str {
     }
 }
 
-fn with_series_context(
+pub(super) fn with_series_context(
     template: PromptTemplate<LinuxPatchReviewState>,
     wants: bool,
 ) -> PromptTemplate<LinuxPatchReviewState> {
@@ -2736,6 +2770,42 @@ pub fn is_stage_exclusive_guide(name: &str) -> bool {
         .iter()
         .flat_map(|def| def.guides)
         .any(|guide| guide.rsplit('/').next() == Some(name))
+}
+
+pub(super) fn select_analysis_stages(
+    state: &LinuxPatchReviewState,
+    definitions: &'static [AnalysisStage],
+) -> (bool, Vec<&'static AnalysisStage>) {
+    let names = state
+        .manual_stages
+        .as_deref()
+        .unwrap_or(&state.planned_stages);
+    if names.is_empty() && state.manual_stages.is_none() {
+        return (state.cheap_mode, definitions.iter().collect());
+    }
+    let mut combined = state.cheap_mode;
+    let mut selected = Vec::new();
+    for name in names {
+        let name = normalize_stage_name(name);
+        if name == COMBINED_ANALYSIS_STAGE_NAME {
+            combined = true;
+        } else if !definitions.iter().any(|stage| stage.name == name) {
+            tracing::warn!("Ignoring unknown review stage {:?}", name);
+            continue;
+        }
+        for stage in definitions
+            .iter()
+            .filter(|stage| name == COMBINED_ANALYSIS_STAGE_NAME || name == stage.name)
+        {
+            if !selected
+                .iter()
+                .any(|s: &&AnalysisStage| s.name == stage.name)
+            {
+                selected.push(stage);
+            }
+        }
+    }
+    (combined, selected)
 }
 
 pub fn analysis_stage_by_name(name: &str) -> Option<&'static AnalysisStage> {
@@ -3570,11 +3640,21 @@ pub fn apply_verification_stage_output(
 pub fn apply_verification_stage_output_for_stage(
     state: &mut LinuxPatchReviewState,
     stage_name: &str,
+    out: VerificationOutput,
+    stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
+) {
+    record_verification_output(state, stage_name, out, stage_lookup);
+    assign_inconclusive_concerns_stages(&mut state.inconclusive_concerns);
+}
+
+pub(super) fn record_verification_output(
+    state: &mut LinuxPatchReviewState,
+    stage_name: &str,
     mut out: VerificationOutput,
     stage_lookup: fn(&str) -> Option<&'static AnalysisStage>,
 ) {
     expand_direct_dismissed_ids(state, &mut out);
-    enrich_verification_output_for_stage(state, stage_name, &mut out, stage_lookup);
+    enrich_verification_evidence(state, stage_name, &mut out, stage_lookup);
     state.verification_findings.extend(out.findings.clone());
     state
         .verification_dismissed
@@ -3583,7 +3663,6 @@ pub fn apply_verification_stage_output_for_stage(
     state
         .inconclusive_concerns
         .extend(out.inconclusive_concerns);
-    assign_inconclusive_concerns_stages(&mut state.inconclusive_concerns);
     state
         .deduplicated_dismissed_concerns
         .extend(out.dismissed_concerns);

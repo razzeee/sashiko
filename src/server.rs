@@ -948,7 +948,6 @@ fn release_tag_display_label(project: crate::project::ProjectId, tag: &str) -> O
             let (major, minor, patch) = parse_three_part_version(rest)?;
             (patch == "0").then(|| format!("gcc-{major}.{minor}.{patch}"))
         }
-        ProjectId::Gnome => None,
         ProjectId::Qemu | ProjectId::Zephyr => {
             let rest = tag.strip_prefix('v')?;
             let matches = is_two_part_version(rest)
