@@ -282,7 +282,11 @@ fn planning_stage_with_effort(
             if let Some(name) = out.relevant_stages.iter().find(|name| !optional_stages.contains(&name.as_str())) {
                 return Err(format!("Unknown optional stage {name:?}. Choose from {optional_list}, or return an empty relevant_stages list."));
             }
-            if dynamic_effort { validate_planning_stage_efforts(analysis_stage_by_name, out)?; }
+            if dynamic_effort {
+                validate_planning_stage_efforts(analysis_stage_by_name, out)?;
+                let missing: Vec<_> = ANALYSIS_STAGES.iter().filter(|stage| !stage.optional || out.relevant_stages.iter().any(|name| name == stage.name)).filter(|stage| !out.stage_efforts.contains_key(stage.name)).map(|stage| stage.name).collect();
+                if !missing.is_empty() { return Err(format!("Missing stage_efforts for {}. Assign medium or high to each planned stage.",missing.join(", "))); }
+            }
             Ok(())
         }))
         .policy(StagePolicy {
@@ -663,6 +667,19 @@ mod tests {
                         .is_ok()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dynamic_planning_requires_effort_for_every_selected_stage() {
+        let stage = planning_stage_with_effort(0.0, Some(crate::ai::EffortMode::Dynamic));
+        let incomplete = json!({"relevant_stages":["interface"],"stage_efforts":{"goal":"medium"}});
+        let error = stage
+            .output_format
+            .validate(&incomplete.to_string(), &Default::default())
+            .unwrap_err();
+        for missing in ["implementation", "execution-flow", "interface"] {
+            assert!(error.contains(missing));
         }
     }
 
