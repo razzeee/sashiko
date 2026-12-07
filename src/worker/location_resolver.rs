@@ -787,20 +787,31 @@ pub fn normalize_file_path_with_worktree(worktree: Option<&Path>, path: &str) ->
     normalize_file_path_with_worktree_and_rev(worktree, None, path)
 }
 
-pub(crate) fn citation_matches_revision(worktree: &Path, revision: &str, location: &Value) -> bool {
-    let Some(file) = location["file"].as_str().and_then(|path| {
-        normalize_file_path_with_worktree_and_rev(Some(worktree), Some(revision), path)
-    }) else {
-        return false;
+pub(crate) fn validate_citation(
+    worktree: &Path,
+    revision: &str,
+    location: &Value,
+) -> Result<(), String> {
+    let field = |key: &str| {
+        location[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{key} must be a nonempty string"))
     };
-    let Some(snippet) = location["code_snippet"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    read_file_content(worktree, Some(revision), &file).is_some_and(|text| text.contains(snippet))
+    let path = field("file")?;
+    let file = normalize_file_path_with_worktree_and_rev(Some(worktree), Some(revision), path)
+        .ok_or_else(|| format!("invalid repository path {path:?}"))?;
+    field("function_or_symbol")?;
+    let snippet = field("code_snippet")?;
+    let content = read_file_content(worktree, Some(revision), &file)
+        .ok_or_else(|| format!("cannot read {file:?} at {revision}"))?;
+    if !content.contains(snippet) {
+        return Err(format!(
+            "code_snippet does not occur in {file:?} at {revision}"
+        ));
+    }
+    Ok(())
 }
 
 fn read_file_content(

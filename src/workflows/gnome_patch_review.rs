@@ -410,23 +410,21 @@ fn verify_revision_citations(
     idx: usize,
 ) -> Result<(), String> {
     let parent = format!("{target}^1");
-    let all_cited = item["locations"].as_array().is_some_and(|locations| {
-        locations.iter().all(|loc| {
-            let revision = if loc["side"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
-            {
-                &parent
-            } else {
-                target
-            };
-            crate::worker::location_resolver::citation_matches_revision(worktree, revision, loc)
-        })
-    });
-    if !all_cited || !crate::workflows::linux_patch_review::has_valid_proof_location(item) {
-        return Err(format!(
-            "{collection}[{idx}] needs a file, symbol, side and verbatim source excerpt. Check each excerpt against the file on the cited side. If source inspection cannot settle the concern, record it as inconclusive with the evidence needed."
-        ));
+    let locations = item["locations"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| format!("{collection}[{idx}].locations must contain source evidence"))?;
+    for (index, location) in locations.iter().enumerate() {
+        let revision = if location["side"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PARENT"))
+        {
+            &parent
+        } else {
+            target
+        };
+        crate::worker::location_resolver::validate_citation(worktree, revision, location)
+            .map_err(|error| format!("{collection}[{idx}].locations[{index}]: {error}. Correct the citation or record the concern as inconclusive."))?;
     }
     Ok(())
 }
